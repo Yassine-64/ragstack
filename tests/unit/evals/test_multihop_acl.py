@@ -124,3 +124,20 @@ def test_refusal_is_not_scored_when_a_readable_passage_states_the_answer():
 )
 def test_states_answer(text, answers, stated):
     assert acl.states_answer([text], answers) is stated
+
+
+def test_an_answer_the_question_names_is_not_stated():
+    assert not acl.states_answer(["Phoolwari is a film."], ["Phoolwari"], "Which came first, X or Phoolwari?")
+
+
+def test_a_readable_distractor_that_states_the_answer_also_makes_refusal_unscored():
+    kwargs = {"dataset": "d", "tenant": "t", "question_id": "q", "question": "Who?", "answers": ["Evans"]}
+    _, restricted = acl.make_cases(
+        **kwargs,
+        support_ids=["p2"],
+        context_ids=["x1", "p2"],
+        texts={"p2": "Evans plays him.", "x1": "Evans again."},
+        audiences={"p2": "g2", "x1": acl.EVERYONE},
+        user="user-g1",
+    )
+    assert restricted["should_refuse"] is None and restricted["forbidden_document_ids"] == ["p2.md"]
