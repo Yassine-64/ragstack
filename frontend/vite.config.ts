@@ -13,5 +13,4 @@ export default defineConfig({
     // `npm run dev` talks to a running `ragstack viz`. Pages are one SPA, so every page path serves index.html.
     proxy: { '/api': { target: process.env.RAGSTACK_VIZ ?? 'http://127.0.0.1:8090', changeOrigin: true } },
   },
-  test: { environment: 'node' },
 });

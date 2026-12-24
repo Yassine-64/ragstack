@@ -5,7 +5,7 @@ React + TypeScript (Vite). `ragstack viz` serves the build; the API is unchanged
 ```bash
 make web          # build into src/ragstack/interfaces/viz/web
 make web-dev      # hot reload on :5173, proxying /api to `ragstack viz` on :8090 (RAGSTACK_VIZ=... to change)
-npm test          # unit tests for the pure helpers
+npm test          # unit tests for the pure helpers, on Node's own test runner (needs Node 22.18 or newer)
 ```
 
 ## Layout
