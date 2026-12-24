@@ -157,6 +157,10 @@ class Container:
             from ragstack.infrastructure.llm.google import GoogleAiLLM
 
             return GoogleAiLLM(s.google_api_key, s.judge_model)
+        if s.judge_model and s.llm == "claude-code":
+            from ragstack.infrastructure.llm.claude_code import ClaudeCodeLLM
+
+            return ClaudeCodeLLM(s.judge_model, s.claude_code_bin)
         if s.judge_model and s.anthropic_api_key:
             from ragstack.infrastructure.llm.anthropic import AnthropicLLM
 

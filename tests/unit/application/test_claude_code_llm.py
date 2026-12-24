@@ -1,9 +1,11 @@
+import asyncio
 import json
+import sys
 
 import pytest
 
 from ragstack.domain.ports import ChatMessage
-from ragstack.infrastructure.llm.claude_code import ClaudeCodeLLM
+from ragstack.infrastructure.llm.claude_code import ClaudeCodeLLM, _subprocess
 
 
 def reply(result="ok", **over):
@@ -55,3 +57,28 @@ async def test_failures_raise_instead_of_returning_empty_text():
         await ClaudeCodeLLM(runner=fake("", 1, "not logged in")[0]).complete([ChatMessage("user", "x")])
     with pytest.raises(RuntimeError, match="claude error"):
         await ClaudeCodeLLM(runner=fake(reply("boom", is_error=True))[0]).complete([ChatMessage("user", "x")])
+
+
+async def test_the_process_runs_in_an_empty_folder_and_gets_the_prompt_on_stdin():
+    script = "import os, sys; print(os.listdir()); print(sys.stdin.read())"
+    assert await _subprocess([sys.executable, "-c", script], "hi") == (0, "[]\nhi\n", "")
+
+
+async def test_a_cancelled_call_does_not_leave_the_process_running(tmp_path):
+    alive = tmp_path / "alive"
+    script = (
+        f"import time; open({str(alive)!r}, 'w').close(); time.sleep(1); open({str(alive)!r}, 'w').write('x')"
+    )
+    call = asyncio.create_task(_subprocess([sys.executable, "-c", script], ""))
+    while not alive.exists():
+        await asyncio.sleep(0.01)
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    await asyncio.sleep(1.2)
+    assert alive.read_text() == ""
+
+
+async def test_a_missing_binary_says_what_to_do():
+    with pytest.raises(RuntimeError, match="install Claude Code"):
+        await ClaudeCodeLLM(binary="no-such-claude").complete([ChatMessage("user", "x")])

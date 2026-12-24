@@ -14,15 +14,29 @@ from ragstack.domain.ports.llm import ChatMessage, Completion
 Runner = Callable[[list[str], str], Awaitable[tuple[int, str, str]]]  # argv, stdin -> code, stdout, stderr
 
 
+_TIMEOUT_S = 300.0
+
+
 async def _subprocess(argv: list[str], stdin: str) -> tuple[int, str, str]:
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        cwd=tempfile.gettempdir(),  # not the project: no CLAUDE.md, no memory
-    )
-    out, err = await proc.communicate(stdin.encode())
+    with tempfile.TemporaryDirectory() as empty:  # not the project, nor a shared folder: no CLAUDE.md to read
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                cwd=empty,
+            )
+        except FileNotFoundError as e:
+            raise RuntimeError(
+                f"{argv[0]!r} was not found: install Claude Code and sign in, or set RAGSTACK_CLAUDE_CODE_BIN"
+            ) from e
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(stdin.encode()), _TIMEOUT_S)
+        finally:
+            if proc.returncode is None:  # timed out or cancelled: do not leave it running
+                proc.kill()
+                await proc.wait()
     return proc.returncode or 0, out.decode(), err.decode()
 
 

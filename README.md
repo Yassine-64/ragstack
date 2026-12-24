@@ -51,7 +51,7 @@ src/ragstack/
 │                      agent loop, evaluation (metrics, judge, runner, report), use cases
 ├── infrastructure/    db (schema, pool, migrations), repositories (Postgres + the hybrid CTE),
 │                      embeddings (fastembed, OpenAI, hashing), rerankers (fastembed, Cohere, lexical),
-│                      llm (Anthropic, OpenAI, Google, scripted), parsers (docparse, text), di container
+│                      llm (Anthropic, OpenAI, Google, Claude Code, scripted), parsers (docparse, text), di container
 └── interfaces/        FastAPI (documents, ask, search, health) · Typer CLI (ingest, ask, search, eval, user, models)
 ```
 
@@ -105,8 +105,10 @@ uv run ragstack ask "Who approves an expense of 20,000 EUR?" --user alice     # 
 make eval         # every config in evals/configs over evals/golden → comparison table
 ```
 
-Set `RAGSTACK_ANTHROPIC_API_KEY` (or OpenAI, or `RAGSTACK_LLM=google` with `RAGSTACK_GOOGLE_API_KEY`) for real answers; the scripted LLM is a test double
-that answers from lexical overlap so the control flow stays testable offline.
+Set `RAGSTACK_ANTHROPIC_API_KEY` (or OpenAI, or `RAGSTACK_LLM=google` with `RAGSTACK_GOOGLE_API_KEY`) for
+real answers. With no key, `RAGSTACK_LLM=claude-code` uses the login of a local Claude Code, a second or two
+slower per call. The scripted LLM is a test double that answers from lexical overlap, so the control flow
+stays testable offline.
 
 HTTP: `ragstack serve` → `POST /v1/documents` (multipart + `users`/`groups`/`everyone`),
 `POST /v1/ask`, `GET /v1/search?q=`, `GET /v1/documents/{id}/exposures`. Identity arrives as
