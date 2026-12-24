@@ -2350,7 +2350,7 @@ requires-dist = [
     { name = "docparse", git = "https://github.com/Yassine-64/docparse.git" },
     { name = "fastapi", marker = "extra == 'api'", specifier = ">=0.115" },
     { name = "fastembed", marker = "extra == 'local'", specifier = ">=0.4" },
-    { name = "google-genai", marker = "extra == 'google'", specifier = ">=1.0" },
+    { name = "google-genai", marker = "extra == 'google'", specifier = ">=1.21" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=1.40" },
     { name = "pgvector", specifier = ">=0.3" },
