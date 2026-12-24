@@ -15,6 +15,9 @@ Runner = Callable[[list[str], str], Awaitable[tuple[int, str, str]]]  # argv, st
 
 
 _TIMEOUT_S = 300.0
+_PLAIN = (
+    "Follow the user's instructions exactly and reply with nothing else."  # not the coding agent's prompt
+)
 
 
 async def _subprocess(argv: list[str], stdin: str) -> tuple[int, str, str]:
@@ -69,10 +72,8 @@ class ClaudeCodeLLM:
         argv = [
             self.binary, "-p", "--model", self.model, "--tools", "", "--no-session-persistence",
             "--disable-slash-commands", "--setting-sources", "", "--strict-mcp-config",
-            "--output-format", "json",
+            "--output-format", "json", "--system-prompt", system or _PLAIN,
         ]  # fmt: skip
-        if system:
-            argv += ["--system-prompt", system]
         async with self._slots:
             code, out, err = await self._run(argv, _transcript(messages))
         if code != 0:
