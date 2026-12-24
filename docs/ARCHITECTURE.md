@@ -33,8 +33,8 @@ ask:     question ─query planner─▶ {rewritten, sub-queries, hyde?}
 
 | layer | contents | may import |
 |---|---|---|
-| `domain` | models (Document, Chunk, AccessGrant, Principal, RetrievedChunk, Answer, Citation, Trace, eval cases), ports (Embedder, Reranker, LLM, DocumentParser, repositories, SearchIndex), pure services (RRF fusion, citation parsing and reference checks, text normalisation) | stdlib, pydantic |
-| `application` | use cases (IngestDocument, Ask, Search, RunEval), pipeline stages (ingestion, retrieval, generation, agent loop), evaluation metrics and runner, `RetrievalConfig` | domain |
+| `domain` | models (Document, Chunk, AccessGrant, Principal, RetrievedChunk, Answer, Citation, Trace, eval cases), ports (Embedder, Reranker, LLM, DocumentParser, repositories, SearchIndex, GraphStore), pure services (RRF fusion, citation parsing and reference checks, text normalisation) | stdlib, pydantic |
+| `application` | use cases (IngestDocument, Ask, Search, RunEval), pipeline stages (ingestion, retrieval, generation, agent loop), evaluation metrics and runner, `RetrievalConfig` | domain, numpy (graph ranking) |
 | `infrastructure` | Postgres repositories + the hybrid search CTE, migrations, embedders (fastembed, OpenAI, hashing fake), rerankers (fastembed cross-encoder, Cohere, none), LLMs (Anthropic, OpenAI, Google Gemini, scripted fake), docparse parser adapter, settings, DI container | application, domain |
 | `interfaces` | FastAPI routers + schemas + dependencies, Typer commands | application via container |
 
@@ -51,6 +51,10 @@ chunks(id, document_id, idx, section_path text[], page, bbox jsonb, context, tex
        metadata jsonb)                        -- BM25 on (context || ' ' || text)
 embedding_models(id, name, dimension, status building|active|retired)   -- which model made the vectors
 chunk_emb_<id>(chunk_id, embedding vector(D))   -- one table per model, HNSW on embedding
+-- graph retrieval (section 7)
+graph_phrases(id, tenant_id, text) · graph_facts(id, chunk_id, subject_id, subject, predicate, object_id, object)
+graph_chunks(chunk_id)                           -- chunks whose facts were extracted
+graph_phrase_emb_<id> · graph_fact_emb_<id> · graph_synonyms_<id>   -- per model, like chunk_emb_<id>
 queries(id, tenant_id, user_id, question, trace jsonb, created_at)    -- trace holds config + scores
 retrievals(query_id, chunk_id, rank)                     -- audit: who was shown what
 eval_runs(id, name, config jsonb, metrics jsonb, per_case jsonb, created_at)
@@ -99,16 +103,28 @@ markdown comparison table; the README table is generated from it, never typed by
 `graph.enabled: true` swaps the `SearchIndex` for `GraphSearchIndex`, which wraps hybrid search; nothing
 downstream changes. Indexing adds an OpenIE step per chunk (two LLM calls) and stores facts, phrases and
 synonym edges (`0005_graph.sql`). Retrieval: top facts, an LLM filter, seed weights, Personalized PageRank,
-ranked chunks (paper arXiv 2502.14802, defaults in `GraphConfig`).
+ranked chunks (paper arXiv 2502.14802, defaults in `GraphConfig`). The graph rank replaces the dense rank;
+BM25 hits keep theirs, so `sparse_k > 0` fuses the two. The filter's tokens count in the query's cost.
+
+The graph can lag behind the chunks: a document is stored even when saving its graph fails, and an unusable
+OpenIE reply leaves its chunk unread. `graph_chunks` records which chunks were read, `ragstack graph build`
+does the rest, startup warns about them, and `ragstack eval` refuses a graph config on a tenant that has any.
 
 The ACL rule: a fact belongs to one chunk and is visible exactly when its chunk is. Every read in
 `PostgresGraph` starts from the same `visible` CTE as hybrid search (`VISIBLE_CTE`), so the facts, the phrase
 and mention counts, the edge weights and the synonym edges PageRank walks are the user's own subgraph, not
-a global graph filtered afterwards. Phrases merge by identity only; synonym edges are stored without an
-ACL and used only when both ends are visible. Known limits: the subgraph is loaded per query (fine for
-thousands of chunks, not millions); a synonym neighbour list may be filled by phrases a user cannot see, so
-a low-access user can have fewer synonym edges than a graph built only from their documents; vectors are
-tied to the active embedding model, so switching models means re-indexing the graph.
+a global graph filtered afterwards. Phrases merge by identity only, and a fact keeps the wording of
+its own document, so a shared phrase never shows how a hidden document spells it. Synonym edges are stored
+without an ACL and used only when both ends are visible.
+
+Vectors and synonym edges belong to an embedding model, so `models reembed`, `activate` and `drop` cover them
+with the chunks' vectors. Re-embedding the graph needs no LLM call.
+
+Known limits: the subgraph is loaded per query and never cached, because a score computed for one user must
+not reach another. That is fine for thousands of chunks, not millions: ranking takes about 0.4 s on the
+11,656 passages of MuSiQue (267k edges), plus the time to read them. A synonym neighbour list may be filled by
+phrases a user cannot see, so a low-access user can have fewer synonym edges than a graph built only from
+their documents. Phrases are compared without punctuation, as in the reference code, so "C" and "C++" are one.
 
 ## 8. Non-goals (v0.1)
 

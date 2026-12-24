@@ -6,6 +6,7 @@ import math
 from collections.abc import Callable
 from typing import Any
 
+from ragstack.application.metering import cost_usd
 from ragstack.application.use_cases import Ask
 from ragstack.domain.models import EvalCase, EvalRun
 from ragstack.domain.ports import EvalRepository
@@ -13,9 +14,6 @@ from ragstack.domain.ports import EvalRepository
 from .index_stats import merge_index_stats
 from .judge import Judge
 from .metrics import leak_rate, mrr, ndcg_at_k, recall_at_k, refusal_correct
-
-# ponytail: flat prices for the models we actually use; replace with a table when models multiply
-_USD_PER_MTOK = {"in": 3.0, "out": 15.0}
 
 
 def _doc_key(rc: Any, wanted: set[str]) -> str:
@@ -129,11 +127,7 @@ class EvalRunner:
             metrics["latency_p95_ms"] = lat[min(len(lat) - 1, int(len(lat) * 0.95))]
         tokens_in = sum(int(r["input_tokens"]) for r in rows)
         tokens_out = sum(int(r["output_tokens"]) for r in rows)
-        metrics["cost_usd_per_query"] = (
-            ((tokens_in * _USD_PER_MTOK["in"] + tokens_out * _USD_PER_MTOK["out"]) / 1e6 / len(rows))
-            if rows
-            else 0.0
-        )
+        metrics["cost_usd_per_query"] = cost_usd(tokens_in, tokens_out) / len(rows) if rows else 0.0
         metrics["cases"] = float(len(rows))
         merge_index_stats(metrics, index_stats)
         run = EvalRun(name=name, config=config, metrics=metrics, per_case=rows)

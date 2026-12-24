@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 from typing import Any
 
 from ragstack.domain.ports import LLM, ChatMessage, Triple
+from ragstack.domain.services.graph import normalize_phrase
 
 log = logging.getLogger(__name__)
 
@@ -35,21 +35,24 @@ _TRIPLE_SYSTEM = (
     "in the RDF graph. Each triple should contain at least one, but preferably two, of the named entities "
     "in the list. Clearly resolve pronouns to their specific names."
 )
-_FENCE = re.compile(r"^```(?:json)?\s*|\s*```$")
 
 
 def json_object(text: str) -> dict[str, Any]:
-    try:
-        data = json.loads(_FENCE.sub("", text.strip()))
-    except ValueError:
-        start, end = text.find("{"), text.rfind("}")
-        if start < 0 or end <= start:
-            return {}
+    """Every top-level JSON object in a reply, merged. Models add prose, wrap in code fences, or answer with
+    two objects in a row (the entity list, then the triples); all of those parse."""
+    decoder = json.JSONDecoder()
+    merged: dict[str, Any] = {}
+    i = text.find("{")
+    while i != -1:
         try:
-            data = json.loads(text[start : end + 1])
+            obj, end = decoder.raw_decode(text, i)
         except ValueError:
-            return {}
-    return data if isinstance(data, dict) else {}
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict):
+            merged.update(obj)
+        i = text.find("{", end)
+    return merged
 
 
 def _ner_messages(passage: str) -> list[ChatMessage]:
@@ -81,20 +84,21 @@ class OpenIE:
         self.llm = llm
         self.max_tokens = max_tokens
 
-    async def extract(self, passage: str) -> list[Triple]:
-        """Triples of one passage. A reply that is not valid JSON yields no triples, so that passage
-        simply has no graph and retrieval falls back to dense for it."""
+    async def extract(self, passage: str) -> list[Triple] | None:
+        """Triples of one passage, or None when the reply holds no list of triples. None means "ask again
+        later", which an empty list does not: some passages state no fact."""
         ner = await self.llm.complete(_ner_messages(passage), max_tokens=self.max_tokens)
         raw = json_object(ner.text).get("named_entities", [])
         entities = [str(e) for e in raw] if isinstance(raw, list) else []
         out = await self.llm.complete(_triple_messages(passage, entities), max_tokens=self.max_tokens)
-        rows = json_object(out.text).get("triples", [])
+        rows = json_object(out.text).get("triples")
         if not isinstance(rows, list):
-            return []
-        triples: list[Triple] = []
+            log.warning("a reply of %d chars held no list of triples", len(out.text))
+            return None
+        triples = []
         for row in rows:
-            if isinstance(row, list) and len(row) == 3 and all(isinstance(x, str) and x.strip() for x in row):
-                triples.append(Triple(row[0].strip(), row[1].strip(), row[2].strip()))
-        if not triples:
-            log.warning("no triples extracted from a passage of %d chars", len(passage))
+            if isinstance(row, list) and len(row) == 3 and all(isinstance(x, str) for x in row):
+                s, p, o = (x.strip() for x in row)
+                if normalize_phrase(s) and p and normalize_phrase(o):  # "$" and "-" would all be one node
+                    triples.append(Triple(s, p, o))
         return triples

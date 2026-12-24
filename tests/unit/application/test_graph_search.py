@@ -3,10 +3,13 @@ The real SQL guarantee is in tests/integration/test_graph_acl.py; here we prove 
 what the store returns, and that the graph finds the second hop that dense search misses."""
 
 import json
+from dataclasses import replace
 
-from ragstack.application.config import GraphConfig
-from ragstack.application.retrieval import GraphSearchIndex
-from ragstack.domain.models import Chunk, Principal
+import pytest
+
+from ragstack.application.config import GraphConfig, SearchConfig
+from ragstack.application.retrieval import GraphSearchIndex, QueryPlan, RetrievalPipeline
+from ragstack.domain.models import Chunk, Principal, Trace
 from ragstack.domain.ports import ChatMessage, Completion, FactHit, SearchHit, SubGraph, Triple
 from ragstack.domain.services.graph import phrase_id
 
@@ -55,7 +58,8 @@ class FakeStore:
 
 
 class FakeBase:
-    """Dense search that only finds the first hop (the question shares words with c1)."""
+    """Dense search that only finds the first hop (the question shares words with c1). With sparse_k, BM25
+    finds the first hop and c3."""
 
     def __init__(self, visible: set[str]) -> None:
         self.visible = visible
@@ -63,7 +67,11 @@ class FakeBase:
 
     async def search(self, principal, query_text, query_vector, dense_k, sparse_k):
         self.calls.append((dense_k, sparse_k))
-        return [SearchHit(chunk(c), SOURCES[c], 1, None, 0.7, None) for c in ("c1",) if c in self.visible]
+        hits = {"c1": SearchHit(chunk("c1"), SOURCES["c1"], 1, None, 0.7, None)}
+        if sparse_k:
+            hits["c1"] = replace(hits["c1"], sparse_rank=2, sparse_score=3.0)
+            hits["c3"] = SearchHit(chunk("c3"), SOURCES["c3"], None, 1, None, 4.0)
+        return [h for c, h in hits.items() if c in self.visible]
 
 
 class FilterLLM:
@@ -76,9 +84,16 @@ class FilterLLM:
     async def complete(self, messages: list[ChatMessage], max_tokens=1024, temperature=0.0):
         self.prompts.append(messages[-1].content)
         if self.reply is not None:
-            return Completion(self.reply)
+            return Completion(self.reply, input_tokens=100, output_tokens=10)
         rows = [[t.subject, t.predicate, t.object] for t in self.keep or []]
-        return Completion(json.dumps({"fact": rows}))
+        return Completion(json.dumps({"fact": rows}), input_tokens=100, output_tokens=10)
+
+
+class Embedder:
+    name, dimension = "fake", 1
+
+    async def embed_query(self, text):
+        return [1.0]
 
 
 def principal() -> Principal:
@@ -97,10 +112,9 @@ async def test_graph_finds_the_second_hop_that_dense_misses():
     idx, _ = index({"c1", "c2", "c3"}, FilterLLM(KEEP_BOTH))
     hits = await idx.search(principal(), "Where is Alice's employer based?", [1.0], 10, 0)
     ids = [h.chunk.id for h in hits]
-    assert ids[:2] == ["c1", "c2"] or set(ids[:2]) == {"c1", "c2"}
+    assert set(ids) == {"c1", "c2"}  # c3 hangs on nothing the question seeds
     assert [h.dense_rank for h in hits] == list(range(1, len(hits) + 1))
     assert all(h.sparse_rank is None for h in hits)
-    assert ids.index("c2") < ids.index("c3") if "c3" in ids else True
 
 
 async def test_a_chunk_the_user_cannot_see_is_never_returned_or_walked():
@@ -123,8 +137,9 @@ async def test_no_surviving_fact_falls_back_to_the_dense_result():
     assert hits[0].dense_score == 0.7
 
 
-async def test_unparseable_filter_reply_falls_back_to_dense():
-    idx, _ = index({"c1", "c2"}, FilterLLM(reply="I think both"))
+@pytest.mark.parametrize("reply", ["I think both", '{"fact": null}', '{"fact": 3}', '["fact"]'])
+async def test_unusable_filter_reply_falls_back_to_dense(reply):
+    idx, _ = index({"c1", "c2"}, FilterLLM(reply=reply))
     assert [h.chunk.id for h in await idx.search(principal(), "q", [1.0], 10, 0)] == ["c1"]
 
 
@@ -138,3 +153,20 @@ async def test_no_query_vector_uses_the_wrapped_index_unchanged():
     idx, base = index({"c1"}, FilterLLM(KEEP_BOTH))
     await idx.search(principal(), "q", None, 10, 7)
     assert base.calls == [(10, 7)]
+
+
+async def test_keyword_hits_keep_their_rank_next_to_the_graph_rank():
+    idx, _ = index({"c1", "c2", "c3"}, FilterLLM(KEEP_BOTH))
+    hits = {h.chunk.id: h for h in await idx.search(principal(), "q", [1.0], 10, 10)}
+    assert hits.keys() == {"c1", "c2", "c3"}
+    assert hits["c1"].dense_rank and hits["c1"].sparse_rank == 2
+    assert hits["c2"].dense_rank and hits["c2"].sparse_rank is None
+    assert hits["c3"].dense_rank is None and hits["c3"].sparse_rank == 1  # BM25 alone found it
+
+
+async def test_the_filters_tokens_are_counted_for_every_search_of_the_question():
+    idx, _ = index({"c1", "c2"}, FilterLLM(KEEP_BOTH))
+    pipe = RetrievalPipeline(idx, Embedder(), SearchConfig(rerank=False))
+    trace = Trace(question="q")
+    await pipe.retrieve(principal(), QueryPlan("q", ["q", "paraphrase"], "h"), trace)
+    assert (trace.input_tokens, trace.output_tokens) == (300, 30)

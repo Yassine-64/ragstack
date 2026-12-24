@@ -16,6 +16,7 @@ from ragstack.application.evaluation import EvalRunner
 from ragstack.application.evaluation.judge import Judge
 from ragstack.application.generation import EvidenceGrader, GroundedAnswerer
 from ragstack.application.ingestion import Contextualizer, GraphIndexer, IngestionPipeline, OpenIE
+from ragstack.application.metering import MeteredLLM
 from ragstack.application.retrieval import GraphSearchIndex, QueryPlanner, RetrievalPipeline
 from ragstack.application.use_cases import Ask, IngestDocument, Search
 from ragstack.domain.ports import LLM, DocumentParser, Embedder, Reranker, SearchIndex
@@ -66,6 +67,12 @@ class Container:
                     chunks - vectors,
                     chunks,
                     self.embedder.name,
+                )
+            if self.config.graph.enabled and (pending := await self.graph_store.count_pending()):
+                log.warning(
+                    "%d chunks have no graph, so graph retrieval finds them only through dense search. "
+                    "Run `ragstack graph build` for their tenants.",
+                    pending,
                 )
 
     async def stop(self) -> None:
@@ -206,8 +213,9 @@ class Container:
 
     @cached_property
     def graph_store(self) -> PostgresGraph:
+        assert self.model_id is not None, "call Container.start() first"
         g = self.config.graph
-        return PostgresGraph(self._pool(), g.synonym_threshold, g.synonym_k)
+        return PostgresGraph(self._pool(), self.model_id, g.synonym_threshold, g.synonym_k)
 
     @cached_property
     def hybrid(self) -> PostgresHybridSearch:
@@ -222,13 +230,18 @@ class Container:
 
     # ---- pipelines & use cases -----------------------------------------------------------
     @cached_property
+    def index_llm(self) -> MeteredLLM:
+        """The LLM as indexing uses it: its totals are what this process spent on building the index."""
+        return MeteredLLM(self.llm)
+
+    @cached_property
+    def graph_indexer(self) -> GraphIndexer:
+        return GraphIndexer(OpenIE(self.index_llm), self.embedder, self.graph_store)
+
+    @cached_property
     def ingestion(self) -> IngestionPipeline:
-        ctx = Contextualizer(self.llm) if self.config.chunking.contextual else None
-        graph = (
-            GraphIndexer(OpenIE(self.llm), self.embedder, self.graph_store)
-            if self.config.graph.enabled
-            else None
-        )
+        ctx = Contextualizer(self.index_llm) if self.config.chunking.contextual else None
+        graph = self.graph_indexer if self.config.graph.enabled else None
         return IngestionPipeline(
             self.parsers, self.embedder, self.documents, self.chunks, ctx, self.config.chunking, graph=graph
         )

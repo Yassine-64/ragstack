@@ -2289,6 +2289,7 @@ source = { editable = "." }
 dependencies = [
     { name = "docparse" },
     { name = "httpx" },
+    { name = "numpy" },
     { name = "pgvector" },
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "pydantic" },
@@ -2352,6 +2353,7 @@ requires-dist = [
     { name = "fastembed", marker = "extra == 'local'", specifier = ">=0.4" },
     { name = "google-genai", marker = "extra == 'google'", specifier = ">=1.0" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "numpy", specifier = ">=2" },
     { name = "openai", marker = "extra == 'openai'", specifier = ">=1.40" },
     { name = "pgvector", specifier = ">=0.3" },
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },

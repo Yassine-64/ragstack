@@ -4,11 +4,15 @@ phrase, edge or chunk reaches a user only through a chunk of a document that use
 from __future__ import annotations
 
 from typing import Any
+from uuid import uuid4
 
+from psycopg import AsyncCursor
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from ragstack.domain.exceptions import EmbeddingModelSwitched
 from ragstack.domain.models import Chunk, Principal
+from ragstack.domain.ports import Embedder
 from ragstack.domain.ports.graph import FactHit, GraphBatch, SubGraph, Triple
 
 from .postgres import _chunk
@@ -26,14 +30,13 @@ _TOP_FACTS = (
     "WITH "
     + VISIBLE_CTE
     + """
-SELECT f.chunk_id, f.subject_id, f.object_id, s.text AS subject, f.predicate, o.text AS object,
-       1 - (f.embedding <=> %(qvec)s::vector) AS score
-FROM graph_facts f
+SELECT f.chunk_id, f.subject_id, f.object_id, f.subject, f.predicate, f.object,
+       1 - (e.embedding <=> %(qvec)s::vector) AS score
+FROM graph_fact_emb___M__ e
+JOIN graph_facts f ON f.id = e.fact_id
 JOIN chunks c ON c.id = f.chunk_id
 JOIN visible v ON v.id = c.document_id
-JOIN graph_phrases s ON s.id = f.subject_id
-JOIN graph_phrases o ON o.id = f.object_id
-ORDER BY f.embedding <=> %(qvec)s::vector
+ORDER BY e.embedding <=> %(qvec)s::vector
 LIMIT %(k)s
 """
 )
@@ -53,7 +56,7 @@ SELECT 'mention', chunk_id, p, 1.0
 FROM (SELECT chunk_id, subject_id AS p FROM vf UNION SELECT chunk_id, object_id FROM vf) m
 UNION ALL
 SELECT 'synonym', y.a, y.b, y.score::float8
-FROM graph_synonyms y
+FROM graph_synonyms___M__ y
 WHERE y.a IN (SELECT p FROM vp) AND y.b IN (SELECT p FROM vp)
 """
 )
@@ -67,24 +70,38 @@ WHERE c.id = ANY(%(ids)s)
 """
 )
 
-# New phrases only: nearest neighbours among the tenant's phrases, kept above the threshold. A phrase of
-# two or fewer letters/digits is skipped, as in the reference code. Pairs are stored once (a < b).
-_SYNONYMS = """
-INSERT INTO graph_synonyms (a, b, score)
-SELECT LEAST(p.id, n.id), GREATEST(p.id, n.id), n.score
-FROM graph_phrases p
-CROSS JOIN LATERAL (
-    SELECT q.id, 1 - (q.embedding <=> p.embedding) AS score
-    FROM graph_phrases q
-    WHERE q.tenant_id = p.tenant_id AND q.id <> p.id
-      AND char_length(regexp_replace(q.text, '[^A-Za-z0-9]', '', 'g')) > 2
-    ORDER BY q.embedding <=> p.embedding
-    LIMIT %(k)s
-) n
-WHERE p.id = ANY(%(ids)s)
-  AND char_length(regexp_replace(p.text, '[^A-Za-z0-9]', '', 'g')) > 2
-  AND n.score >= %(threshold)s
-ON CONFLICT (a, b) DO UPDATE SET score = GREATEST(graph_synonyms.score, EXCLUDED.score)
+_PENDING = """
+SELECT c.* FROM chunks c JOIN documents d ON d.id = c.document_id
+WHERE d.tenant_id = %(tenant)s AND d.deleted_at IS NULL AND c.id > %(after)s
+  AND NOT EXISTS (SELECT 1 FROM graph_chunks g WHERE g.chunk_id = c.id)
+ORDER BY c.id LIMIT %(limit)s
+"""
+
+# Nearest neighbours of the given phrases among the tenant's phrases, kept above the threshold. A phrase of
+# two or fewer letters/digits is skipped, as in the reference code. Pairs are stored once (a < b), and two
+# new phrases find each other, so the pairs are grouped: one upsert must not propose a pair twice.
+_LINK = """
+WITH new AS (
+    SELECT e.phrase_id AS id, e.embedding, p.tenant_id
+    FROM graph_phrase_emb___M__ e JOIN graph_phrases p ON p.id = e.phrase_id
+    WHERE e.phrase_id = ANY(%(ids)s) AND char_length(regexp_replace(p.text, '[^A-Za-z0-9]', '', 'g')) > 2
+), pairs AS (
+    SELECT LEAST(new.id, n.id) AS a, GREATEST(new.id, n.id) AS b, max(n.score) AS score
+    FROM new CROSS JOIN LATERAL (
+        SELECT q.id, 1 - (e.embedding <=> new.embedding) AS score
+        FROM graph_phrase_emb___M__ e JOIN graph_phrases q ON q.id = e.phrase_id
+        WHERE q.tenant_id = new.tenant_id AND q.id <> new.id
+          AND char_length(regexp_replace(q.text, '[^A-Za-z0-9]', '', 'g')) > 2
+        ORDER BY e.embedding <=> new.embedding
+        LIMIT %(k)s
+    ) n
+    WHERE n.score >= %(threshold)s
+    GROUP BY 1, 2
+), stored AS (
+    INSERT INTO graph_synonyms___M__ (a, b, score) SELECT a, b, score FROM pairs
+    ON CONFLICT (a, b) DO UPDATE SET score = GREATEST(graph_synonyms___M__.score, EXCLUDED.score)
+)
+UPDATE graph_phrase_emb___M__ SET linked = true WHERE phrase_id = ANY(%(ids)s)
 """
 
 
@@ -94,34 +111,129 @@ def _acl(principal: Principal) -> dict[str, Any]:
 
 class PostgresGraph:
     def __init__(
-        self, pool: AsyncConnectionPool, synonym_threshold: float = 0.8, synonym_k: int = 20
+        self,
+        pool: AsyncConnectionPool,
+        model_id: int,
+        synonym_threshold: float = 0.8,
+        synonym_k: int = 20,
     ) -> None:
         self.pool = pool
+        self.model_id = model_id  # whose vectors this process reads and writes
         self.synonym_threshold = synonym_threshold
         self.synonym_k = synonym_k
 
+    def _sql(self, statement: str) -> str:
+        return statement.replace("__M__", str(int(self.model_id)))
+
+    def _link(self, ids: list[str]) -> dict[str, Any]:
+        return {"ids": ids, "k": self.synonym_k, "threshold": self.synonym_threshold}
+
+    # ---- writing -------------------------------------------------------------------------
     async def add(self, tenant_id: str, batch: GraphBatch) -> None:
-        phrases = [(pid, tenant_id, text, vec) for pid, (text, vec) in batch.phrases.items()]
-        facts = [(f.chunk_id, f.subject_id, f.triple.predicate, f.object_id, f.vector) for f in batch.facts]
         async with self.pool.connection() as conn, conn.cursor() as cur:  # one transaction
-            await cur.executemany(
-                "INSERT INTO graph_phrases (id, tenant_id, text, embedding) VALUES (%s,%s,%s,%s) "
-                "ON CONFLICT (id) DO NOTHING",
-                phrases,
-            )
-            await cur.executemany(
-                "INSERT INTO graph_facts (chunk_id, subject_id, predicate, object_id, embedding) "
-                "VALUES (%s,%s,%s,%s,%s)",
-                facts,
+            # one writer per tenant at a time, or two new phrases saved side by side would never be linked
+            await cur.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"graph:{tenant_id}",)
             )
             await cur.execute(
-                _SYNONYMS,
-                {"k": self.synonym_k, "ids": list(batch.phrases), "threshold": self.synonym_threshold},
+                "INSERT INTO graph_chunks SELECT unnest(%s::text[]) ON CONFLICT DO NOTHING RETURNING chunk_id",
+                (batch.chunk_ids,),
+            )
+            mine = {r[0] for r in await cur.fetchall()}  # the rest were indexed by someone else meanwhile
+            facts = [(uuid4().hex, f) for f in batch.facts if f.chunk_id in mine]
+            used = {p for _, f in facts for p in (f.subject_id, f.object_id)}
+            phrases = [(pid, *batch.phrases[pid]) for pid in sorted(used)]
+            await cur.executemany(
+                "INSERT INTO graph_phrases (id, tenant_id, text) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
+                [(pid, tenant_id, text) for pid, text, _ in phrases],
+            )
+            await cur.executemany(
+                "INSERT INTO graph_facts (id, chunk_id, subject_id, subject, predicate, object_id, object) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s)",
+                [
+                    (
+                        i,
+                        f.chunk_id,
+                        f.subject_id,
+                        f.triple.subject,
+                        f.triple.predicate,
+                        f.object_id,
+                        f.triple.object,
+                    )
+                    for i, f in facts
+                ],
+            )
+            # as for chunks: `models activate` locks these tables, so a process still on the old model stops here
+            await cur.execute(
+                "SELECT 1 FROM embedding_models WHERE id = %s AND status = 'active'", (self.model_id,)
+            )
+            if await cur.fetchone() is None:
+                raise EmbeddingModelSwitched()
+            await self._store_vectors(cur, [(p, v) for p, _, v in phrases], [(i, f.vector) for i, f in facts])
+            await cur.execute(self._sql(_LINK), self._link([p for p, _, _ in phrases]))
+
+    async def _store_vectors(
+        self,
+        cur: AsyncCursor[Any],
+        phrases: list[tuple[str, list[float]]],
+        facts: list[tuple[str, list[float]]],
+    ) -> None:
+        for table, key, rows in (("phrase", "phrase_id", phrases), ("fact", "fact_id", facts)):
+            await cur.executemany(
+                f"INSERT INTO graph_{table}_emb_{self.model_id} ({key}, embedding) VALUES (%s,%s) "
+                "ON CONFLICT DO NOTHING",
+                rows,
             )
 
+    async def reembed(self, embedder: Embedder, batch_size: int = 64) -> int:
+        """Gives every phrase and fact a vector from this model, and phrases their synonym edges. No LLM call:
+        the text is stored. Commits per batch, so a stopped run resumes. Returns how many it embedded."""
+        total = 0
+        for table, text in (
+            ("phrase", "t.text"),
+            ("fact", "t.subject || ' ' || t.predicate || ' ' || t.object"),
+        ):
+            missing = (
+                f"SELECT t.id, {text} FROM graph_{table}s t WHERE NOT EXISTS (SELECT 1 FROM "
+                f"graph_{table}_emb_{self.model_id} e WHERE e.{table}_id = t.id) ORDER BY t.id LIMIT %s"
+            )
+            while rows := await self._fetch(missing, (batch_size,)):
+                vectors = await embedder.embed_documents([r[1] for r in rows])
+                new = [(r[0], v) for r, v in zip(rows, vectors, strict=True)]
+                async with self.pool.connection() as conn, conn.cursor() as cur:
+                    await self._store_vectors(cur, *((new, []) if table == "phrase" else ([], new)))
+                total += len(new)
+        # after all vectors are in, so that a phrase can find every neighbour
+        unlinked = f"SELECT phrase_id FROM graph_phrase_emb_{self.model_id} WHERE NOT linked LIMIT %s"
+        while rows := await self._fetch(unlinked, (batch_size,)):
+            async with self.pool.connection() as conn:
+                await conn.execute(self._sql(_LINK), self._link([r[0] for r in rows]))
+        return total
+
+    async def _fetch(self, sql: str, params: tuple[Any, ...]) -> list[tuple[Any, ...]]:
+        async with self.pool.connection() as conn:
+            return await (await conn.execute(sql, params)).fetchall()
+
+    # ---- what is left to index -------------------------------------------------------------
+    async def pending(self, tenant_id: str, after: str, limit: int) -> list[Chunk]:
+        async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(_PENDING, {"tenant": tenant_id, "after": after, "limit": limit})
+            return [_chunk(r) for r in await cur.fetchall()]
+
+    async def count_pending(self, tenant_id: str | None = None) -> int:
+        """Live chunks with no graph, in one tenant or in all."""
+        rows = await self._fetch(
+            "SELECT count(*) FROM chunks c JOIN documents d ON d.id = c.document_id "
+            "WHERE d.deleted_at IS NULL AND (%s::text IS NULL OR d.tenant_id = %s) "
+            "AND NOT EXISTS (SELECT 1 FROM graph_chunks g WHERE g.chunk_id = c.id)",
+            (tenant_id, tenant_id),
+        )
+        return int(rows[0][0])
+
+    # ---- reading, always through the ACL ---------------------------------------------------
     async def top_facts(self, principal: Principal, query_vector: list[float], k: int) -> list[FactHit]:
         async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(_TOP_FACTS, {**_acl(principal), "qvec": query_vector, "k": k})
+            await cur.execute(self._sql(_TOP_FACTS), {**_acl(principal), "qvec": query_vector, "k": k})
             rows = await cur.fetchall()
         return [
             FactHit(
@@ -136,7 +248,7 @@ class PostgresGraph:
 
     async def subgraph(self, principal: Principal) -> SubGraph:
         async with self.pool.connection() as conn, conn.cursor() as cur:
-            await cur.execute(_SUBGRAPH, _acl(principal))
+            await cur.execute(self._sql(_SUBGRAPH), _acl(principal))
             rows = await cur.fetchall()
         return SubGraph(
             fact_edges=[(a, b, float(w)) for kind, a, b, w in rows if kind == "fact"],

@@ -9,7 +9,7 @@ from typing import Any
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from ragstack.domain.models import Principal
+from ragstack.domain.models import Principal, Trace
 from ragstack.domain.ports.search import SearchHit
 
 from .postgres import _chunk
@@ -78,6 +78,7 @@ class PostgresHybridSearch:
         query_vector: list[float] | None,
         dense_k: int,
         sparse_k: int,
+        trace: Trace | None = None,
     ) -> list[SearchHit]:
         if query_vector is None:
             query_vector = [0.0] * self.dimension

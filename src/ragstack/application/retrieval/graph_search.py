@@ -1,28 +1,25 @@
-"""HippoRAG 2 retrieval as a SearchIndex, so the pipeline, RRF, reranker and agent loop are untouched.
+"""HippoRAG 2 retrieval as a SearchIndex, so RRF, the reranker and the agent loop are untouched.
 
 query → top facts (visible only) → LLM filter → seed phrases + dense-scored passages →
 PPR over the principal's visible subgraph → ranked chunks.
+The graph rank replaces the dense rank; keyword hits keep theirs, so `sparse_k > 0` fuses graph and BM25.
 Nothing here reads outside what the store returns for this principal. With no surviving fact the
-result is the wrapped index's own (dense) result, as in the paper."""
+result is the wrapped index's own result, as in the paper."""
 
 from __future__ import annotations
 
+import asyncio
 import json
-import logging
+from collections import Counter
+from dataclasses import replace
 
 from ragstack.application.config import GraphConfig
 from ragstack.application.ingestion.openie import json_object
-from ragstack.domain.models import Principal
-from ragstack.domain.ports import LLM, ChatMessage, FactHit, GraphStore, SearchHit, SearchIndex
-from ragstack.domain.services.graph import (
-    graph_edges,
-    normalize_phrase,
-    passage_seeds,
-    personalized_pagerank,
-    phrase_seeds,
-)
+from ragstack.domain.models import Principal, Trace
+from ragstack.domain.ports import LLM, ChatMessage, FactHit, GraphStore, SearchHit, SearchIndex, SubGraph
+from ragstack.domain.services.graph import normalize_phrase, passage_seeds, phrase_seeds
 
-log = logging.getLogger(__name__)
+from .pagerank import rank_nodes
 
 _FILTER_SYSTEM = (
     "You are a filter in a question-answering system. Select the facts that are relevant to the question, "
@@ -45,9 +42,10 @@ class FactFilter:
         self.llm = llm
         self.config = config
 
-    async def keep(self, question: str, hits: list[FactHit]) -> list[FactHit]:
+    async def keep(self, question: str, hits: list[FactHit]) -> tuple[list[FactHit], int, int]:
+        """The kept facts, and the call's input and output tokens."""
         if not hits:
-            return []
+            return [], 0, 0
         candidates = json.dumps(
             {"fact": [[h.triple.subject, h.triple.predicate, h.triple.object] for h in hits]}
         )
@@ -61,11 +59,11 @@ class FactFilter:
         rows = json_object(reply.text).get("fact", [])
         wanted = {
             _key(*(str(x) for x in r))
-            for r in rows
-            if isinstance(rows, list) and isinstance(r, list) and len(r) == 3
+            for r in (rows if isinstance(rows, list) else [])
+            if isinstance(r, list) and len(r) == 3
         }
         kept = [h for h in hits if _key(h.triple.subject, h.triple.predicate, h.triple.object) in wanted]
-        return kept[: self.config.filter_max]
+        return kept[: self.config.filter_max], reply.input_tokens, reply.output_tokens
 
 
 class GraphSearchIndex:
@@ -82,47 +80,40 @@ class GraphSearchIndex:
         query_vector: list[float] | None,
         dense_k: int,
         sparse_k: int,
+        trace: Trace | None = None,
     ) -> list[SearchHit]:
-        if query_vector is None:
-            return await self.base.search(principal, query_text, None, dense_k, sparse_k)
-        dense = await self.base.search(principal, query_text, query_vector, dense_k, 0)
+        base = await self.base.search(principal, query_text, query_vector, dense_k, sparse_k)
+        if query_vector is None or dense_k == 0:
+            return base
         facts = await self.store.top_facts(principal, query_vector, self.config.linking_top_k)
-        kept = await self.filter.keep(query_text, facts)
+        kept, tokens_in, tokens_out = await self.filter.keep(query_text, facts)
+        if trace is not None:
+            trace.input_tokens += tokens_in
+            trace.output_tokens += tokens_out
         if not kept:
-            return dense
+            return base
 
         sub = await self.store.subgraph(principal)
-        chunks_per_phrase: dict[str, int] = {}
-        for _, p in sub.mentions:
-            chunks_per_phrase[p] = chunks_per_phrase.get(p, 0) + 1
+        dense = {h.chunk.id: h.dense_score for h in base if h.dense_score is not None}
+        scores = await asyncio.to_thread(self._walk, sub, kept, dense)  # numpy work, off the event loop
+        chunk_ids = {c for c, _ in sub.mentions} | dense.keys()
+        ranked = sorted(  # ties by id, so equal scores always come out in the same order
+            (c for c in chunk_ids if c in scores), key=lambda c: (-round(scores[c], 12), c)
+        )[:dense_k]
+
+        known = {h.chunk.id: h for h in base}
+        missing = [c for c in ranked if c not in known]
+        for chunk, source in await self.store.chunks(principal, missing):
+            known[chunk.id] = SearchHit(chunk, source, None, None, None, None)
+        found = [c for c in ranked if c in known]
+        hits = [replace(known[c], dense_rank=i, dense_score=scores[c]) for i, c in enumerate(found, 1)]
+        rest = [h for h in base if h.sparse_rank is not None and h.chunk.id not in set(found)]
+        return hits + [replace(h, dense_rank=None, dense_score=None) for h in rest]
+
+    def _walk(self, sub: SubGraph, kept: list[FactHit], dense: dict[str, float]) -> dict[str, float]:
+        chunks_per_phrase = Counter(p for _, p in sub.mentions)
         reset = phrase_seeds(
             [(h.subject_id, h.object_id, h.score) for h in kept], chunks_per_phrase, self.config.linking_top_k
         )
-        reset.update(
-            passage_seeds(
-                {h.chunk.id: h.dense_score for h in dense if h.dense_score is not None},
-                self.config.passage_weight,
-            )
-        )
-        scores = personalized_pagerank(graph_edges(sub), reset, self.config.damping)
-
-        chunk_ids = {c for c, _ in sub.mentions} | {h.chunk.id for h in dense}
-        ranked = sorted((c for c in chunk_ids if c in scores), key=lambda c: scores[c], reverse=True)[
-            :dense_k
-        ]
-        found = {c.id: (c, src) for c, src in await self.store.chunks(principal, ranked)}
-        hits: list[SearchHit] = []
-        for cid in ranked:
-            if cid in found:
-                chunk, source = found[cid]
-                hits.append(
-                    SearchHit(
-                        chunk=chunk,
-                        source_name=source,
-                        dense_rank=len(hits) + 1,  # the graph rank takes the dense slot RRF reads
-                        sparse_rank=None,
-                        dense_score=scores[cid],
-                        sparse_score=None,
-                    )
-                )
-        return hits
+        reset.update(passage_seeds(dense, self.config.passage_weight))
+        return rank_nodes(sub, reset, self.config.damping)

@@ -45,7 +45,8 @@ async def test_graph_is_saved_after_the_document():
     assert graph.prepared == [3] and graph.saved == ["t"] and len(documents.saved) == 1
 
 
-async def test_graph_save_failure_keeps_the_document():
+async def test_graph_save_failure_keeps_the_document_and_says_how_to_add_the_graph(caplog):
     documents = FakeDocuments()
-    doc, n = await pipeline(FakeGraph(fail_save=True), documents).ingest(Path("a.txt"), "t", [])
+    doc, n = await pipeline(FakeGraph(fail_save=True), documents).ingest(Path("a.txt"), "acme", [])
     assert n == 3 and len(documents.saved) == 1
+    assert "ragstack graph build --tenant acme" in caplog.text

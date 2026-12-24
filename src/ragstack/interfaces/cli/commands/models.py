@@ -11,6 +11,7 @@ import typer
 from ragstack.infrastructure.db.models import activate as activate_model
 from ragstack.infrastructure.db.models import drop_model, embedded_chunks, model_id_by_name, register_model
 from ragstack.infrastructure.db.models import reembed as reembed_model
+from ragstack.infrastructure.repositories.graph import PostgresGraph
 
 from ._common import run
 
@@ -40,11 +41,14 @@ def reembed(batch_size: int = typer.Option(64), verbose: bool = typer.Option(Fal
     async def go(c):  # type: ignore[no-untyped-def]
         model_id = await register_model(c.pool, c.embedder.name, c.embedder.dimension)
         n = await reembed_model(c.pool, c.embedder, model_id, batch_size)
+        graph = PostgresGraph(c.pool, model_id, c.config.graph.synonym_threshold, c.config.graph.synonym_k)
+        n_graph = await graph.reembed(c.embedder, batch_size)
         async with c.pool.connection() as conn:
             cur = await conn.execute("SELECT status FROM embedding_models WHERE id = %s", (model_id,))
             (status,) = await cur.fetchone()
         then = "Search uses it already." if status == "active" else "Next: ragstack models activate"
-        typer.echo(f"✓ {c.embedder.name}: embedded {n} chunks (model {model_id}). {then}")
+        graph_note = f" and {n_graph} graph entries" if n_graph else ""
+        typer.echo(f"✓ {c.embedder.name}: embedded {n} chunks{graph_note} (model {model_id}). {then}")
 
     run(go, verbose=verbose, check_model=False)
 

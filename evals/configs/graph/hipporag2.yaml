@@ -1,7 +1,6 @@
-# HippoRAG 2 with per-user ACL. Kept out of evals/configs/*.yaml on purpose: the make targets run every config
-# there against one index, and this one needs facts extracted at ingest. Without them every query silently
-# falls back to dense search. Ingest with this config, then evaluate with it:
-#   RAGSTACK_CONFIG_PATH=evals/configs/graph/hipporag2.yaml uv run ragstack ingest ...
+# HippoRAG 2 with per-user ACL. Not in evals/configs/*.yaml on purpose: the make targets run every config there
+# on an index that has no graph. Build the graph first, then evaluate:
+#   uv run ragstack graph build --tenant TENANT
 #   uv run ragstack eval GOLDEN --config evals/configs/graph/hipporag2.yaml
 name: hipporag2-acl
 graph: {enabled: true}

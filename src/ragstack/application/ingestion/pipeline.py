@@ -95,5 +95,10 @@ class IngestionPipeline:
             try:  # the document is already stored; without a graph its chunks are found by dense search
                 await self.graph.save(tenant_id, facts)
             except Exception:
-                log.exception("graph indexing failed for %s; chunks stay searchable without it", document.id)
+                log.exception(
+                    "%s is stored and searchable, but its graph was not saved. Run `ragstack graph build "
+                    "--tenant %s` to add it.",
+                    parsed.source_name,
+                    tenant_id,
+                )
         return document, len(chunks)

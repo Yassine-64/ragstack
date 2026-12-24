@@ -3,7 +3,12 @@ import json
 import pytest
 
 from ragstack.application.evaluation import comparison_table
-from ragstack.application.evaluation.index_stats import INDEX_KEYS, load_index_stats, merge_index_stats
+from ragstack.application.evaluation.index_stats import (
+    INDEX_KEYS,
+    add_index_stats,
+    load_index_stats,
+    merge_index_stats,
+)
 from ragstack.domain.models import EvalRun
 
 
@@ -38,6 +43,18 @@ def test_merge_adds_stats_and_ignores_none():
     assert metrics == {"mrr": 0.5}
     merge_index_stats(metrics, {"index_seconds": 12.0})
     assert metrics == {"mrr": 0.5, "index_seconds": 12.0}
+
+
+def test_runs_that_built_one_index_add_up(tmp_path):
+    path = tmp_path / "new" / "stats.json"
+    add_index_stats(path, 1_000_000, 100_000, 60.0)
+    add_index_stats(path, 1_000_000, 0, 30.5)
+    assert load_index_stats(path) == {
+        "index_cost_usd": 7.5,
+        "index_seconds": 90.5,
+        "index_tokens_in": 2_000_000.0,
+        "index_tokens_out": 100_000.0,
+    }
 
 
 def test_keys_are_the_documented_four():

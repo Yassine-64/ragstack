@@ -27,10 +27,12 @@ class IndexedFact:
 
 @dataclass(frozen=True)
 class GraphBatch:
-    """What indexing one document adds: facts, and the phrases they mention (id -> text, vector)."""
+    """What indexing some chunks adds: facts, the phrases they mention (id -> text, vector), and the chunks
+    that were read. A chunk can be read and hold no fact; one that is missing here still needs its graph."""
 
     facts: list[IndexedFact] = field(default_factory=list)
     phrases: dict[str, tuple[str, list[float]]] = field(default_factory=dict)
+    chunk_ids: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -54,6 +56,10 @@ class SubGraph:
 @runtime_checkable
 class GraphStore(Protocol):
     async def add(self, tenant_id: str, batch: GraphBatch) -> None: ...
+
+    async def pending(self, tenant_id: str, after: str, limit: int) -> list[Chunk]:
+        """Live chunks with no graph yet, by id, starting after the given one."""
+        ...
 
     async def top_facts(self, principal: Principal, query_vector: list[float], k: int) -> list[FactHit]: ...
 
