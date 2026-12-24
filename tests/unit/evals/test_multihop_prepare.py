@@ -52,7 +52,11 @@ def test_golden_cases(built):
     cases = [json.loads(line) for line in (built / "golden.jsonl").read_text().splitlines()]
     assert len({c["id"] for c in cases}) == len(cases) == 10
     where = _audience_of_file(built)
+    questions, _ = fake_load("hotpotqa", None)
+    context = {q.id: {f"hotpotqa-{int(t[1:]):05d}.md" for t in q.context_titles} for q in questions[:-1]}
     for c in cases:
+        unreadable = {d for d in context[c["id"].split("-")[1]] if not acl.can_read(c["user_id"], where[d[:-3]])}
+        assert set(c.get("forbidden_document_ids", [])) == unreadable
         assert c["tenant_id"] == "mh-hotpotqa-smoke-s3-p0.4"
         if "baseline" in c["tags"]:
             assert c["user_id"] == acl.ALL_ACCESS and "forbidden_document_ids" not in c
@@ -65,8 +69,12 @@ def test_golden_cases(built):
 def test_seed_script(built):
     seed = (built / "seed.sh").read_text()
     assert "T=mh-hotpotqa-smoke-s3-p0.4\n" in seed
-    assert 'user all-access --tenant "$T" --group g1 --group g2 --group g3 --group g4' in seed
-    assert 'user user-public --tenant "$T"' in seed
+    users = [line for line in seed.splitlines() if line.startswith("$R user ")]
+    assert users == [
+        '$R user all-access --tenant "$T" --group g1 --group g2 --group g3 --group g4',
+        *(f'$R user user-{g} --tenant "$T" --group {g}' for g in ("g1", "g2", "g3", "g4")),
+        '$R user user-public --tenant "$T"',
+    ]
     corpus = (built / "corpus").resolve()
     ingests = {}  # folder -> the grant its passages get
     for line in seed.splitlines():
@@ -114,6 +122,22 @@ def test_support_is_matched_by_text_when_titles_repeat(tmp_path, monkeypatch):
     assert cases[0]["relevant_document_ids"] == ["m-1.md"]
     assert "n_support=1" in cases[1]["tags"]
     assert json.loads((out / "meta.json").read_text())["questions_dropped"] == 1
+
+
+def test_the_build_leaves_refusal_unscored_when_a_readable_passage_states_the_answer(tmp_path, monkeypatch):
+    def load(dataset, raw_dir):
+        passages = [sources.Passage(f"m-{i}", f"T{i}", "Paris it is") for i in range(40)]
+        questions = [
+            sources.Question(f"q{i}", "where?", ["Paris"], [f"T{i}", f"T{i + 1}"], [f"T{i}", f"T{i + 1}"])
+            for i in range(39)
+        ]
+        return questions, passages
+
+    monkeypatch.setattr(sources, "load", load)
+    out = prepare.build("2wiki", "full", raw_dir=tmp_path / "raw", out_root=tmp_path)
+    cases = [json.loads(line) for line in (out / "golden.jsonl").read_text().splitlines()]
+    half_locked = [c for c in cases if "restricted" in c["tags"] and "n_locked=1" in c["tags"]]
+    assert half_locked and all(c["should_refuse"] is None for c in half_locked)
 
 
 def test_every_build_gets_its_own_tenant(tmp_path, monkeypatch):
