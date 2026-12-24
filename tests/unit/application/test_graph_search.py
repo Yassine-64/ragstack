@@ -9,6 +9,7 @@ import pytest
 
 from ragstack.application.config import GraphConfig, SearchConfig
 from ragstack.application.retrieval import GraphSearchIndex, QueryPlan, RetrievalPipeline
+from ragstack.application.retrieval.pagerank import rank_nodes
 from ragstack.domain.models import Chunk, Principal, Trace
 from ragstack.domain.ports import ChatMessage, Completion, FactHit, SearchHit, SubGraph, Triple
 from ragstack.domain.services.graph import phrase_id
@@ -170,3 +171,51 @@ async def test_the_filters_tokens_are_counted_for_every_search_of_the_question()
     trace = Trace(question="q")
     await pipe.retrieve(principal(), QueryPlan("q", ["q", "paraphrase"], "h"), trace)
     assert (trace.input_tokens, trace.output_tokens) == (300, 30)
+
+
+class ManyHops(FakeStore):
+    """hub sits in three chunks, so its weight is split; c9 is a dense hit that no fact links to."""
+
+    async def top_facts(self, principal, query_vector, k):
+        return [
+            FactHit("c1", Triple("hub", "r", "leaf"), "hub", "leaf", 0.9),
+            FactHit("c2", Triple("hub", "r", "other"), "hub", "other", 0.6),
+        ]
+
+    async def subgraph(self, principal):
+        return SubGraph(
+            fact_edges=[("hub", "leaf", 1.0), ("hub", "other", 1.0)],
+            mentions=[("c1", "hub"), ("c1", "leaf"), ("c2", "hub"), ("c2", "other"), ("c3", "hub")],
+        )
+
+    async def chunks(self, principal, chunk_ids):
+        return [(Chunk(id=c, document_id="d", index=0, text=c), "x.md") for c in chunk_ids]
+
+
+class TwoDense:
+    async def search(self, principal, query_text, query_vector, dense_k, sparse_k):
+        c3, c9 = (Chunk(id=c, document_id="d", index=0, text=c) for c in ("c3", "c9"))
+        return [SearchHit(c3, "x.md", 1, None, 0.8, None), SearchHit(c9, "x.md", 2, None, 0.3, None)]
+
+
+async def ranks(**config) -> dict[str, float]:
+    keep = [Triple("hub", "r", "leaf"), Triple("hub", "r", "other")]
+    idx = GraphSearchIndex(TwoDense(), ManyHops(set()), FilterLLM(keep), GraphConfig(enabled=True, **config))
+    hits = await idx.search(principal(), "q", [1.0], 10, 0)
+    assert [h.dense_rank for h in hits] == [1, 2, 3, 4]
+    return {h.chunk.id: h.dense_score or 0.0 for h in hits}
+
+
+async def test_the_ranking_uses_every_part_of_the_method():
+    """Seeds: hub 0.75 / 3 chunks, leaf 0.9, other 0.6, and 0.05 for c3, the best dense hit."""
+    sub = await ManyHops(set()).subgraph(principal())
+    seeds = {"hub": 0.25, "leaf": 0.9, "other": 0.6, "c3": 0.05}
+    for damping in (0.5, 0.8):
+        expected = rank_nodes(sub, seeds, damping)
+        got = await ranks(damping=damping)
+        assert list(got) == ["c1", "c2", "c3", "c9"]  # c9 has no link and still comes back, last
+        assert got == pytest.approx({**{c: expected[c] for c in ("c1", "c2", "c3")}, "c9": 0.0})
+
+
+async def test_filter_max_caps_the_kept_facts():
+    assert (await ranks(filter_max=1))["c2"] < (await ranks())["c2"]

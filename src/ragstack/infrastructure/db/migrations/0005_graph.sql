@@ -5,7 +5,7 @@
 CREATE TABLE graph_phrases (
     id        text PRIMARY KEY,           -- hash of tenant + normalised text
     tenant_id text NOT NULL,
-    text      text NOT NULL
+    text      text NOT NULL             -- normalised, so it shows no document's spelling
 );
 CREATE INDEX graph_phrases_tenant_idx ON graph_phrases (tenant_id);
 
@@ -33,12 +33,10 @@ BEGIN
         phrase_id text PRIMARY KEY REFERENCES graph_phrases (id) ON DELETE CASCADE,
         embedding vector(%s) NOT NULL,
         linked    boolean NOT NULL DEFAULT false)', model, dimension);
-    EXECUTE format('CREATE INDEX ON graph_phrase_emb_%s USING hnsw (embedding vector_cosine_ops)', model);
     EXECUTE format('CREATE INDEX ON graph_phrase_emb_%s (phrase_id) WHERE NOT linked', model);
     EXECUTE format('CREATE TABLE graph_fact_emb_%s (
         fact_id   text PRIMARY KEY REFERENCES graph_facts (id) ON DELETE CASCADE,
         embedding vector(%s) NOT NULL)', model, dimension);
-    EXECUTE format('CREATE INDEX ON graph_fact_emb_%s USING hnsw (embedding vector_cosine_ops)', model);
     EXECUTE format('CREATE TABLE graph_synonyms_%s (
         a     text NOT NULL REFERENCES graph_phrases (id) ON DELETE CASCADE,
         b     text NOT NULL REFERENCES graph_phrases (id) ON DELETE CASCADE,
@@ -46,5 +44,9 @@ BEGIN
         PRIMARY KEY (a, b),
         CHECK (a < b))', model);
     EXECUTE format('CREATE INDEX ON graph_synonyms_%s (b)', model);
+    IF dimension <= 2000 THEN  -- the most that HNSW can index; a larger model is searched without
+        EXECUTE format('CREATE INDEX ON graph_phrase_emb_%s USING hnsw (embedding vector_cosine_ops)', model);
+        EXECUTE format('CREATE INDEX ON graph_fact_emb_%s USING hnsw (embedding vector_cosine_ops)', model);
+    END IF;
 END $$;
 SELECT create_graph_vectors(id, dimension) FROM embedding_models;

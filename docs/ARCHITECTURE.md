@@ -113,17 +113,22 @@ BM25 hits keep theirs, so `sparse_k > 0` fuses the two. The filter's tokens coun
 
 The graph can lag behind the chunks: a document is stored even when saving its graph fails, and an unusable
 OpenIE reply leaves its chunk unread. `graph_chunks` records which chunks were read, `ragstack graph build`
-does the rest, startup warns about them, and `ragstack eval` refuses a graph config on a tenant that has any.
+does the rest, startup warns about them, and `ragstack eval` refuses a graph config when more than 1% are missing.
 
 The ACL rule: a fact belongs to one chunk and is visible exactly when its chunk is. Every read in
 `PostgresGraph` starts from the same `visible` CTE as hybrid search (`VISIBLE_CTE`), so the facts, the phrase
 and mention counts, the edge weights and the synonym edges PageRank walks are the user's own subgraph, not
-a global graph filtered afterwards. Phrases merge by identity only, and a fact keeps the wording of
-its own document, so a shared phrase never shows how a hidden document spells it. Synonym edges are stored
+a global graph filtered afterwards. Phrases merge by identity only. A phrase is stored and
+embedded in its normalised form and a fact keeps the wording of its own document, so a shared phrase depends
+on no single document and never shows how a hidden one spells it. Synonym edges are stored
 without an ACL and used only when both ends are visible.
 
 Vectors and synonym edges belong to an embedding model, so `models reembed`, `activate` and `drop` cover them
 with the chunks' vectors. Re-embedding the graph needs no LLM call.
+
+Differences from the reference code: seeds are the top `dense_k` passages rather than all of them, fact scores
+are plain cosine rather than min-max scaled, each new phrase is compared with its 100 nearest rather than
+2,047, and an unusable reply is retried by the next build rather than stored as empty.
 
 Known limits: the subgraph is loaded per query and never cached, because a score computed for one user must
 not reach another. That is fine for thousands of chunks, not millions: ranking takes about 0.4 s on the

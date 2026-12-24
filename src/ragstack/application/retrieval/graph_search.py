@@ -99,14 +99,18 @@ class GraphSearchIndex:
         chunk_ids = {c for c, _ in sub.mentions} | dense.keys()
         ranked = sorted(  # ties by id, so equal scores always come out in the same order
             (c for c in chunk_ids if c in scores), key=lambda c: (-round(scores[c], 12), c)
-        )[:dense_k]
+        )
+        # a dense hit the walk gave nothing (the weakest one, with no graph) still ranks, after the others
+        ranked = (ranked + [c for c in dense if c not in scores])[:dense_k]
 
         known = {h.chunk.id: h for h in base}
         missing = [c for c in ranked if c not in known]
         for chunk, source in await self.store.chunks(principal, missing):
             known[chunk.id] = SearchHit(chunk, source, None, None, None, None)
         found = [c for c in ranked if c in known]
-        hits = [replace(known[c], dense_rank=i, dense_score=scores[c]) for i, c in enumerate(found, 1)]
+        hits = [
+            replace(known[c], dense_rank=i, dense_score=scores.get(c, 0.0)) for i, c in enumerate(found, 1)
+        ]
         rest = [h for h in base if h.sparse_rank is not None and h.chunk.id not in set(found)]
         return hits + [replace(h, dense_rank=None, dense_score=None) for h in rest]
 

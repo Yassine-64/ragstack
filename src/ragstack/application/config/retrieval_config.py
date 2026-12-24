@@ -26,7 +26,7 @@ class SearchConfig(BaseModel):
 
 
 class GraphConfig(BaseModel):
-    """HippoRAG 2 (arXiv 2502.14802). Defaults follow the paper and its reference code."""
+    """HippoRAG 2 (arXiv 2502.14802). Defaults follow the paper; docs/ARCHITECTURE.md lists what differs."""
 
     enabled: bool = False
     linking_top_k: int = Field(
@@ -36,7 +36,7 @@ class GraphConfig(BaseModel):
     damping: float = Field(default=0.5, gt=0, lt=1)
     passage_weight: float = Field(default=0.05, ge=0, description="passage seed weight vs phrase seeds")
     synonym_threshold: float = Field(default=0.8, ge=-1, le=1)
-    synonym_k: int = Field(default=20, ge=1, description="nearest phrases checked per new phrase")
+    synonym_k: int = Field(default=100, ge=1, description="nearest phrases checked per new phrase")
 
 
 class QueryConfig(BaseModel):

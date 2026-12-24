@@ -14,6 +14,7 @@ from ragstack.domain.exceptions import EmbeddingModelSwitched
 from ragstack.domain.models import Chunk, Principal
 from ragstack.domain.ports import Embedder
 from ragstack.domain.ports.graph import FactHit, GraphBatch, SubGraph, Triple
+from ragstack.domain.services.graph import normalize_phrase
 
 from .postgres import _chunk
 from .search import VISIBLE_CTE
@@ -115,7 +116,7 @@ class PostgresGraph:
         pool: AsyncConnectionPool,
         model_id: int,
         synonym_threshold: float = 0.8,
-        synonym_k: int = 20,
+        synonym_k: int = 100,
     ) -> None:
         self.pool = pool
         self.model_id = model_id  # whose vectors this process reads and writes
@@ -232,9 +233,22 @@ class PostgresGraph:
 
     # ---- reading, always through the ACL ---------------------------------------------------
     async def top_facts(self, principal: Principal, query_vector: list[float], k: int) -> list[FactHit]:
+        """The k nearest facts, each once: a statement repeated in many chunks must not fill the list."""
+        limit = 4 * k
+        distinct: dict[tuple[str, str, str], dict[str, Any]] = {}
         async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(self._sql(_TOP_FACTS), {**_acl(principal), "qvec": query_vector, "k": k})
-            rows = await cur.fetchall()
+            while True:
+                await cur.execute(
+                    self._sql(_TOP_FACTS), {**_acl(principal), "qvec": query_vector, "k": limit}
+                )
+                rows = await cur.fetchall()
+                for r in rows:
+                    distinct.setdefault(
+                        (r["subject_id"], normalize_phrase(r["predicate"]), r["object_id"]), r
+                    )
+                if len(distinct) >= k or len(rows) < limit:
+                    break
+                limit *= 4
         return [
             FactHit(
                 chunk_id=r["chunk_id"],
@@ -243,7 +257,7 @@ class PostgresGraph:
                 object_id=r["object_id"],
                 score=float(r["score"]),
             )
-            for r in rows
+            for r in list(distinct.values())[:k]
         ]
 
     async def subgraph(self, principal: Principal) -> SubGraph:

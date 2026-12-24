@@ -14,6 +14,7 @@ app = typer.Typer(help="Build the knowledge graph that graph retrieval walks.", 
 @app.command()
 def build(
     tenant: str = typer.Option("default"),
+    config: str | None = typer.Option(None, help="RetrievalConfig YAML (its graph section is used)"),
     index_stats: Path | None = typer.Option(None, help="add this run's cost and time to a JSON file"),
     verbose: bool = typer.Option(False, "-v"),
 ) -> None:
@@ -25,6 +26,8 @@ def build(
             done, failed = await c.graph_indexer.build(tenant)
         typer.echo(f"✓ {tenant}: graph built for {done} chunks")
         if failed:
-            typer.secho(f"{failed} replies could not be read; run this again to retry", fg="yellow", err=True)
+            typer.secho(
+                f"{failed} chunks failed (see the log); run this again to retry them", fg="yellow", err=True
+            )
 
-    run(go, verbose=verbose)
+    run(go, config, verbose)

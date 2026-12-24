@@ -157,11 +157,11 @@ facts from several passages. It has not been measured here yet.
 ```bash
 ragstack ingest docs/*.md --everyone --config evals/configs/graph/hipporag2.yaml   # new documents
 ragstack graph build --tenant default                  # documents that are already stored
-ragstack ask "..." --config evals/configs/graph/hipporag2.yaml
+ragstack ask "..." --user alice --config evals/configs/graph/hipporag2.yaml
 ```
 
 Extraction costs two LLM calls per chunk, and each search one more. `graph build` only does chunks that have
-no graph, so a stopped or partly failed run is finished by running it again.
+no graph, so running it again finishes a stopped run and retries the chunks that failed.
 
 ## Upgrading an existing database
 

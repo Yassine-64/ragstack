@@ -5,12 +5,15 @@ both for chunks that have no graph yet."""
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from ragstack.domain.models import Chunk
 from ragstack.domain.ports import Embedder, GraphBatch, GraphStore, IndexedFact, Triple
-from ragstack.domain.services.graph import phrase_id
+from ragstack.domain.services.graph import normalize_phrase, phrase_id
 
 from .openie import OpenIE
+
+log = logging.getLogger(__name__)
 
 
 class GraphIndexer:
@@ -32,6 +35,17 @@ class GraphIndexer:
         async with self._slots:
             return await self.openie.extract(chunk.text)
 
+    async def _extract_or_skip(self, chunks: list[Chunk]) -> list[list[Triple] | None]:
+        """A chunk the provider refuses must not hold up the others. If it refuses all of them, it is down."""
+        replies = await asyncio.gather(*(self._extract(c) for c in chunks), return_exceptions=True)
+        errors = [r for r in replies if isinstance(r, BaseException)]
+        if errors and len(errors) == len(chunks) > 1:
+            raise errors[0]
+        for chunk, reply in zip(chunks, replies, strict=True):
+            if isinstance(reply, BaseException):
+                log.warning("chunk %s: %s: %s", chunk.id, type(reply).__name__, reply)
+        return [None if isinstance(r, BaseException) else r for r in replies]
+
     async def _embed(self, texts: list[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for i in range(0, len(texts), self.batch_size):
@@ -39,7 +53,13 @@ class GraphIndexer:
         return vectors
 
     async def prepare(self, tenant_id: str, chunks: list[Chunk]) -> GraphBatch:
-        per_chunk = await asyncio.gather(*(self._extract(c) for c in chunks))
+        return await self._embed_facts(
+            tenant_id, chunks, await asyncio.gather(*(self._extract(c) for c in chunks))
+        )
+
+    async def _embed_facts(
+        self, tenant_id: str, chunks: list[Chunk], per_chunk: list[list[Triple] | None]
+    ) -> GraphBatch:
         seen: set[tuple[str, str, str, str]] = set()
         pending: list[tuple[str, Triple, str, str]] = []  # chunk id, triple, subject id, object id
         phrase_text: dict[str, str] = {}
@@ -52,8 +72,9 @@ class GraphIndexer:
                     continue
                 seen.add(key)
                 pending.append((chunk.id, t, s, o))
-                phrase_text.setdefault(s, t.subject)
-                phrase_text.setdefault(o, t.object)
+                # not the wording of whoever came first: that could be a document the asking user cannot
+                # read, and its vector would decide which synonym edges they get
+                phrase_text[s], phrase_text[o] = normalize_phrase(t.subject), normalize_phrase(t.object)
         if not pending:
             return GraphBatch(chunk_ids=read)
         fact_vecs = await self._embed([f"{t.subject} {t.predicate} {t.object}" for _, t, _, _ in pending])
@@ -69,11 +90,11 @@ class GraphIndexer:
 
     async def build(self, tenant_id: str, batch_size: int = 32) -> tuple[int, int]:
         """Index every chunk of the tenant that has no graph, batch by batch, so a stopped run resumes.
-        Returns (chunks indexed, chunks whose reply could not be read)."""
+        Returns (chunks indexed, chunks that failed)."""
         done = failed = 0
         after = ""
         while chunks := await self.store.pending(tenant_id, after, batch_size):
-            batch = await self.prepare(tenant_id, chunks)
+            batch = await self._embed_facts(tenant_id, chunks, await self._extract_or_skip(chunks))
             await self.save(tenant_id, batch)
             done += len(batch.chunk_ids)
             failed += len(chunks) - len(batch.chunk_ids)

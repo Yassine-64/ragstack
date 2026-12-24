@@ -63,16 +63,18 @@ async def scalar(pool, sql: str):
         return (await (await conn.execute(sql)).fetchone())[0]
 
 
-async def store_chunk(pool, cid: str, user: str = "ann", model: int = 1, embedder: Embedder = OLD) -> None:
-    doc = Document(id=f"d-{cid}", tenant_id="t", source_name=f"{cid}.md")
+async def store_chunk(
+    pool, cid: str, user: str = "ann", model: int = 1, embedder: Embedder = OLD, tenant: str = "t"
+) -> None:
+    doc = Document(id=f"d-{cid}", tenant_id=tenant, source_name=f"{cid}.md")
     grant = AccessGrant(document_id=doc.id, principal_type=PrincipalType.USER, principal_id=user)
     chunk = Chunk(id=cid, index=0, text=cid, document_id=doc.id)
     await PostgresDocuments(pool, model).add_with_chunks(doc, [grant], [chunk], [embedder.vector(cid)])
 
 
-def batch(cid: str, *facts: tuple[str, str, str], embedder: Embedder = OLD) -> GraphBatch:
+def batch(cid: str, *facts: tuple[str, str, str], embedder: Embedder = OLD, tenant: str = "t") -> GraphBatch:
     def ids(f: tuple[str, str, str]) -> tuple[str, str]:
-        return phrase_id("t", f[0]), phrase_id("t", f[2])
+        return phrase_id(tenant, f[0]), phrase_id(tenant, f[2])
 
     return GraphBatch(
         facts=[IndexedFact(cid, Triple(*f), *ids(f), embedder.vector(" ".join(f))) for f in facts],
@@ -117,6 +119,50 @@ async def test_a_fact_never_shows_how_a_hidden_document_spells_a_shared_phrase(p
     await graph.add("t", batch("open", ("Project X", "has", "a logo")))
     facts = await graph.top_facts(ANN, [0.0, 0.0, 1.0], 10)
     assert [f.triple for f in facts] == [Triple("Project X", "has", "a logo")]
+
+
+async def test_a_chunk_is_returned_only_to_who_may_read_it(pool):
+    await store_chunk(pool, "secret", user="bob")
+    await store_chunk(pool, "open")
+    graph = PostgresGraph(pool, 1)
+    assert [c.id for c, _ in await graph.chunks(ANN, ["secret", "open"])] == ["open"]
+
+
+async def test_a_synonym_edge_needs_both_ends_visible_and_never_crosses_tenants(pool):
+    other = Principal(tenant_id="u", user_id="ann")
+    await store_chunk(pool, "open")
+    await store_chunk(pool, "secret", user="bob")
+    await store_chunk(pool, "theirs", tenant="u")
+    graph = PostgresGraph(pool, 1)
+    await graph.add("t", batch("open", ("Quartz Ltd", "is", "a firm")))
+    await graph.add("t", batch("secret", ("Quartz Limited", "is", "bankrupt")))
+    await graph.add("u", batch("theirs", ("Quartz Limited", "is", "a firm"), tenant="u"))
+    assert await scalar(pool, "SELECT count(*) FROM graph_synonyms_1") >= 1  # stored, but not for Ann
+    assert (await graph.subgraph(ANN)).synonym_edges == []
+    assert (await graph.subgraph(other)).synonym_edges == []
+    crossing = (
+        "SELECT count(*) FROM graph_synonyms_1 y JOIN graph_phrases a ON a.id = y.a "
+        "JOIN graph_phrases b ON b.id = y.b WHERE a.tenant_id <> b.tenant_id"
+    )
+    assert await scalar(pool, crossing) == 0
+
+
+async def test_phrases_below_the_threshold_are_not_linked(pool):
+    await store_chunk(pool, "c1")
+    graph = PostgresGraph(pool, 1, synonym_threshold=0.999)
+    await graph.add("t", batch("c1", ("Quartz Ltd", "is", "Quartz Limited")))
+    assert (await graph.subgraph(ANN)).synonym_edges == []
+
+
+async def test_a_fact_repeated_in_many_chunks_takes_one_place(pool):
+    graph = PostgresGraph(pool, 1)
+    for i in range(30):
+        await store_chunk(pool, f"c{i}")
+        await graph.add("t", batch(f"c{i}", ("Acme", "is", "a firm")))
+    await store_chunk(pool, "paris")
+    await graph.add("t", batch("paris", ("Quartz Ltd", "is based in", "Paris")))
+    facts = await graph.top_facts(ANN, OLD.vector("Acme is a firm"), 2)
+    assert [f.triple.object for f in facts] == ["a firm", "Paris"]
 
 
 async def test_a_chunk_is_pending_until_it_was_read_and_is_never_added_twice(pool):
@@ -180,6 +226,23 @@ async def test_a_model_switch_takes_the_graph_along(pool, dimension):
     await drop_model(pool, model_id)
     left = "SELECT count(*) FROM pg_tables WHERE tablename LIKE 'graph%' AND tablename ~ '_2$'"
     assert await scalar(pool, left) == 0
+
+
+async def test_a_graph_save_that_races_the_switch_is_refused(pool):
+    new = Embedder("new", 2)
+    await store_chunk(pool, "c1")
+    model_id = await register_model(pool, new.name, new.dimension)
+    await reembed(pool, new, model_id)
+    async with pool.connection() as holder:  # holds the registry row: activate stops right after its locks
+        await holder.execute("SELECT 1 FROM embedding_models WHERE status = 'active' FOR UPDATE")
+        switching = asyncio.create_task(activate(pool, model_id))
+        await asyncio.sleep(0.3)
+        saving = asyncio.create_task(PostgresGraph(pool, 1).add("t", batch("c1", ("Acme", "makes", "tnt"))))
+        await asyncio.sleep(0.3)
+    await asyncio.wait_for(switching, 10)
+    with pytest.raises(EmbeddingModelSwitched):
+        await asyncio.wait_for(saving, 10)
+    assert await PostgresGraph(pool, model_id).count_pending() == 1
 
 
 async def test_a_database_in_the_middle_of_a_switch_gets_graph_tables_for_both_models(

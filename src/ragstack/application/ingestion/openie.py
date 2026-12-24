@@ -55,6 +55,38 @@ def json_object(text: str) -> dict[str, Any]:
     return merged
 
 
+def _entities(text: str) -> list[str]:
+    """The entity list: under its key, or bare, since the prompt asks for "a JSON list"."""
+    found = json_object(text).get("named_entities")
+    if found is None and "[" in text:
+        try:
+            found, _ = json.JSONDecoder().raw_decode(text, text.index("["))
+        except ValueError:
+            return []
+    return [str(e) for e in found if isinstance(e, str)] if isinstance(found, list) else []
+
+
+def _triple_rows(text: str) -> list[Any] | None:
+    """The list of triples. Of a reply that was cut off, the rows that arrived whole; None without any."""
+    rows = json_object(text).get("triples")
+    if isinstance(rows, list):
+        return rows
+    decoder, whole = json.JSONDecoder(), []
+    at = text.find("[", text.find('"triples"')) + 1 if '"triples"' in text else 0
+    while at > 0 and (at := text.find("[", at)) != -1:
+        try:
+            row, at = decoder.raw_decode(text, at)
+        except ValueError:
+            break
+        whole.append(row)
+    return whole or None
+
+
+def _clean(text: str) -> str:
+    """Without what Postgres cannot store: NUL and lone surrogates, both legal in JSON strings."""
+    return text.replace("\0", "").encode("utf-8", "ignore").decode().strip()
+
+
 def _ner_messages(passage: str) -> list[ChatMessage]:
     return [
         ChatMessage("system", _NER_SYSTEM),
@@ -80,7 +112,7 @@ def _triple_messages(passage: str, entities: list[str]) -> list[ChatMessage]:
 
 
 class OpenIE:
-    def __init__(self, llm: LLM, max_tokens: int = 2048) -> None:
+    def __init__(self, llm: LLM, max_tokens: int = 4096) -> None:
         self.llm = llm
         self.max_tokens = max_tokens
 
@@ -88,17 +120,16 @@ class OpenIE:
         """Triples of one passage, or None when the reply holds no list of triples. None means "ask again
         later", which an empty list does not: some passages state no fact."""
         ner = await self.llm.complete(_ner_messages(passage), max_tokens=self.max_tokens)
-        raw = json_object(ner.text).get("named_entities", [])
-        entities = [str(e) for e in raw] if isinstance(raw, list) else []
-        out = await self.llm.complete(_triple_messages(passage, entities), max_tokens=self.max_tokens)
-        rows = json_object(out.text).get("triples")
-        if not isinstance(rows, list):
+        messages = _triple_messages(passage, _entities(ner.text))
+        out = await self.llm.complete(messages, max_tokens=self.max_tokens)
+        rows = _triple_rows(out.text)
+        if rows is None:
             log.warning("a reply of %d chars held no list of triples", len(out.text))
             return None
         triples = []
         for row in rows:
             if isinstance(row, list) and len(row) == 3 and all(isinstance(x, str) for x in row):
-                s, p, o = (x.strip() for x in row)
+                s, p, o = (_clean(x) for x in row)
                 if normalize_phrase(s) and p and normalize_phrase(o):  # "$" and "-" would all be one node
                     triples.append(Triple(s, p, o))
         return triples

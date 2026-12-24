@@ -28,13 +28,15 @@ def _minmax(scores: Mapping[str, float]) -> dict[str, float]:
 def phrase_seeds(
     facts: Iterable[tuple[str, str, float]], chunks_per_phrase: Mapping[str, int], top_k: int
 ) -> dict[str, float]:
-    """Seed weight per phrase from the kept facts (subject id, object id, score). A phrase that sits in
-    many visible chunks is diluted, as in the reference code. The count is the caller's *visible* count."""
-    seeds: dict[str, float] = {}
+    """Seed weight per phrase from the kept facts (subject id, object id, score): the mean score of its facts,
+    divided by the number of chunks it sits in, as in the reference code. The count is the caller's *visible*
+    count. Ties go by id, so a question always gets the same seeds."""
+    scores: dict[str, list[float]] = {}
     for s, o, score in facts:
         for p in {s, o}:
-            seeds[p] = seeds.get(p, 0.0) + score / max(1, chunks_per_phrase.get(p, 1))
-    return dict(sorted(seeds.items(), key=lambda kv: kv[1], reverse=True)[:top_k])
+            scores.setdefault(p, []).append(score)
+    seeds = {p: sum(v) / len(v) / max(1, chunks_per_phrase.get(p, 1)) for p, v in scores.items()}
+    return dict(sorted(seeds.items(), key=lambda kv: (-kv[1], kv[0]))[:top_k])
 
 
 def passage_seeds(dense_scores: Mapping[str, float], weight: float) -> dict[str, float]:

@@ -4,7 +4,7 @@ import pytest
 
 from ragstack.application.ingestion import GraphIndexer, OpenIE
 from ragstack.domain.models import Chunk
-from ragstack.domain.ports import ChatMessage, Completion
+from ragstack.domain.ports import ChatMessage, Completion, Triple
 from ragstack.domain.services.graph import phrase_id
 
 
@@ -69,6 +69,24 @@ async def test_a_reply_with_no_list_of_triples_is_not_an_empty_passage(reply):
     assert await OpenIE(ScriptLLM("nope", '{"triples": []}')).extract("x") == []
 
 
+async def test_openie_keeps_the_whole_rows_of_a_reply_that_was_cut_off():
+    cut = '{"named_entities": ["A"], "triples": [["A", "b", "C [1]"], ["D", "e", "F"], ["G", "h'
+    triples = await OpenIE(ScriptLLM("[]", cut)).extract("x")
+    assert [t.subject for t in triples or []] == ["A", "D"]
+
+
+@pytest.mark.parametrize("reply", ['["Alice", "Acme"]', '```json\n["Alice", "Acme"]\n```'])
+async def test_a_bare_entity_list_reaches_the_triple_prompt(reply):
+    llm = ScriptLLM(reply, '{"triples": []}')
+    await OpenIE(llm).extract("x")
+    assert '["Alice", "Acme"]' in llm.calls[1][-1].content
+
+
+async def test_openie_drops_characters_that_postgres_cannot_store():
+    reply = r'{"triples": [["Ac\u0000me", "ma\ud800kes", "tnt"]]}'
+    assert await OpenIE(ScriptLLM("[]", reply)).extract("x") == [Triple("Acme", "makes", "tnt")]
+
+
 async def test_openie_reads_two_objects_in_a_row_and_drops_phrases_of_symbols():
     reply = (
         'Sure!\n{"named_entities": ["Acme"]}\n{"triples": [["Acme", "costs", "$"], ["Acme", "makes", "tnt"]]}'
@@ -88,6 +106,8 @@ async def test_indexer_merges_phrase_identity_but_keeps_each_fact_with_its_chunk
     assert sorted(f.chunk_id for f in batch.facts) == ["c0", "c1"]
     assert set(batch.phrases) == {phrase_id("t", "Alice"), phrase_id("t", "ACME")}
     assert all(len(f.vector) == 2 for f in batch.facts)
+    # the shared node depends on no single document's spelling: that document may be hidden from the user
+    assert {text for text, _ in batch.phrases.values()} == {"alice", "acme"}
 
 
 def chunks(n: int) -> list[Chunk]:
@@ -117,3 +137,21 @@ async def test_build_does_what_is_pending_and_a_second_run_retries_only_what_fai
     assert await indexer.build("t", batch_size=2) == (1, 0)
     assert len(llm.calls) == 2  # one chunk, two calls: what was done is not paid for again
     assert await indexer.build("t") == (0, 0)
+
+
+async def test_build_carries_on_past_a_chunk_the_provider_refuses_but_not_when_it_is_down():
+    class Llm(ScriptLLM):
+        refused = ("passage 1",)
+
+        async def complete(self, messages, max_tokens=1024, temperature=0.0):
+            if messages[-1].content.endswith(self.refused):
+                raise TimeoutError("refused")
+            return await super().complete(messages, max_tokens, temperature)
+
+    llm, store = Llm("[]", '{"triples": []}'), Store(chunks(4))
+    indexer = GraphIndexer(OpenIE(llm), Embedder(), store)
+    assert await indexer.build("t") == (3, 1)
+
+    llm.refused, store.added = ("0", "1", "2", "3"), []
+    with pytest.raises(TimeoutError):
+        await indexer.build("t")

@@ -19,9 +19,14 @@ def test_a_phrase_of_symbols_only_has_no_identity():
 
 
 def test_phrase_seeds_dilute_by_visible_chunk_count_and_keep_top_k():
-    seeds = phrase_seeds([("a", "b", 0.8), ("a", "c", 0.4)], {"a": 2, "b": 1, "c": 1}, top_k=2)
-    assert math.isclose(seeds["a"], 0.6) and math.isclose(seeds["b"], 0.8)
-    assert set(seeds) == {"a", "b"}
+    seeds = phrase_seeds([("a", "b", 0.8), ("a", "c", 0.2)], {"a": 2, "b": 1, "c": 1}, top_k=2)
+    assert seeds.keys() == {"a", "b"}  # the mean of a's facts, halved for its two chunks: 0.25, above c's 0.2
+    assert math.isclose(seeds["a"], 0.25) and math.isclose(seeds["b"], 0.8)
+
+
+def test_phrase_seeds_break_ties_by_id():
+    facts = [("d", "c", 0.5), ("b", "a", 0.5)]
+    assert list(phrase_seeds(facts, {}, top_k=3)) == ["a", "b", "c"]
 
 
 def test_passage_seeds_are_minmax_scaled_by_weight():
