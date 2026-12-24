@@ -14,6 +14,7 @@ from ragstack.domain.ports import Completion
 from ragstack.domain.services.graph import phrase_id
 from ragstack.infrastructure.repositories.graph import PostgresGraph
 from ragstack.infrastructure.repositories.search import PostgresHybridSearch
+from ragstack.interfaces.viz import lab as lab_module
 from ragstack.interfaces.viz.app import create_app
 from ragstack.interfaces.viz.lab import Busy, Lab
 from ragstack.interfaces.viz.sample import Sample
@@ -122,6 +123,33 @@ async def test_reset_takes_back_only_what_the_sample_gave(client, graph_containe
         users = "SELECT id FROM users WHERE tenant_id = %s"
         assert await (await conn.execute(users, (tenant,))).fetchall() == [("alice",)]
     assert (await graph_container.access.resolve(tenant, "alice")).group_ids == {"finance"}
+
+
+def add_foreign(conn, tenant):
+    return conn.execute(
+        "INSERT INTO documents (id, tenant_id, source_name) VALUES (gen_random_uuid()::text, %s, 'real.txt')",
+        (tenant,),
+    )
+
+
+async def test_reset_sees_a_document_that_is_still_being_saved(client, graph_container, tenant):  # noqa: F811
+    await index(client)
+    async with graph_container.pool.connection() as conn:
+        await add_foreign(conn, tenant)
+        reset = asyncio.create_task(client.post("/api/reset"))
+        await asyncio.wait({reset}, timeout=0.5)
+        assert not reset.done()
+    assert (await reset).status_code == 403
+    assert await graph_container.chunks.count(tenant) == 2
+
+
+async def test_reset_gives_up_on_a_long_write(client, graph_container, tenant, monkeypatch):  # noqa: F811
+    await index(client)
+    monkeypatch.setattr(lab_module, "LOCK_WAIT", "100ms")
+    async with graph_container.pool.connection() as conn:
+        await add_foreign(conn, tenant)
+        assert (await client.post("/api/reset")).status_code == 409
+    assert await graph_container.chunks.count(tenant) == 2
 
 
 async def test_reset_waits_its_turn_while_the_same_project_is_indexed(client, graph_container):  # noqa: F811

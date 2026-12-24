@@ -172,6 +172,8 @@ class Projects:
         lab = await self.lab(project)
         if project not in self._meta and (await lab.state())["documents"] == 0:
             raise PermissionError(f"{project} was not created in the lab")
+        if project not in self._samples:  # read from the database, so not every group came from the lab
+            lab.sample = replace(lab.sample, users=[replace(u, groups=()) for u in lab.sample.users])
         return lab
 
     async def reset(self, project: str) -> dict[str, Any]:

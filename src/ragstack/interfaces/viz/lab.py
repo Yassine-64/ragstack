@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from psycopg.errors import LockNotAvailable
 from psycopg.rows import dict_row
 
 from ragstack.application.generation import EvidenceGrader, GroundedAnswerer
@@ -27,6 +28,7 @@ from .sample import Sample
 
 QA_K = 5  # passages the model reads, as in the paper
 LAB = {"lab": True}  # metadata of every document the lab stores: it deletes no other
+LOCK_WAIT = "5s"  # how long a reset waits for documents that are being written
 _MAX_NODES = 400
 
 Emit = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -247,30 +249,42 @@ class Lab:
         """Delete everything the lab stored for this project. The caller holds the project's lock."""
         t = self.sample.tenant
         assert self.c.pool is not None
-        async with self.c.pool.connection() as conn:  # one transaction: all of it or nothing
-            await conn.execute("LOCK TABLE documents IN SHARE ROW EXCLUSIVE MODE")  # none arrives in between
-            cur = await conn.execute(
-                "SELECT 1 FROM documents WHERE tenant_id = %s AND NOT metadata @> %s::jsonb LIMIT 1",
-                (t, json.dumps(LAB)),
-            )
-            if await cur.fetchone() is not None:
-                raise PermissionError(
-                    f"{t} holds documents that were not added in the lab, so it is left alone"
+        try:
+            async with self.c.pool.connection() as conn:  # one transaction: all of it or nothing
+                # No document may arrive in between. Writes of every tenant queue behind this lock, so it
+                # does not wait for long.
+                await conn.execute("SELECT set_config('lock_timeout', %s, true)", (LOCK_WAIT,))
+                await conn.execute("LOCK TABLE documents IN SHARE ROW EXCLUSIVE MODE")
+                cur = await conn.execute(
+                    "SELECT 1 FROM documents WHERE tenant_id = %s AND NOT metadata @> %s::jsonb LIMIT 1",
+                    (t, json.dumps(LAB)),
                 )
-            await conn.execute(
-                "DELETE FROM documents WHERE tenant_id = %s", (t,)
-            )  # and chunks, grants, facts
-            await conn.execute("DELETE FROM graph_phrases WHERE tenant_id = %s", (t,))
-            for u in self.sample.users:  # only what the sample gave them
-                await conn.execute(
-                    "DELETE FROM group_members WHERE tenant_id = %s AND user_id = %s AND group_id = ANY(%s)",
-                    (t, u.id, list(u.groups)),
+                if await cur.fetchone() is not None:
+                    raise PermissionError(
+                        f"{t} holds documents that were not added in the lab, so it is left alone"
+                    )
+                cur = await conn.execute(  # an older version of the sample may have given these groups
+                    "SELECT DISTINCT g.principal_id FROM access_grants g JOIN documents d "
+                    "ON d.id = g.document_id WHERE d.tenant_id = %s AND g.principal_type = 'group'",
+                    (t,),
                 )
-                await conn.execute(
-                    "DELETE FROM users u WHERE tenant_id = %s AND id = %s AND NOT EXISTS (SELECT 1 FROM "
-                    "group_members g WHERE g.tenant_id = u.tenant_id AND g.user_id = u.id)",
-                    (t, u.id),
-                )
+                granted = [group for (group,) in await cur.fetchall()]
+                # chunks, grants and facts go with their document
+                await conn.execute("DELETE FROM documents WHERE tenant_id = %s", (t,))
+                await conn.execute("DELETE FROM graph_phrases WHERE tenant_id = %s", (t,))
+                for u in self.sample.users:  # only what the sample gave them
+                    await conn.execute(
+                        "DELETE FROM group_members WHERE tenant_id = %s AND user_id = %s "
+                        "AND group_id = ANY(%s)",
+                        (t, u.id, [*u.groups, *granted]),
+                    )
+                    await conn.execute(
+                        "DELETE FROM users u WHERE tenant_id = %s AND id = %s AND NOT EXISTS (SELECT 1 FROM "
+                        "group_members g WHERE g.tenant_id = u.tenant_id AND g.user_id = u.id)",
+                        (t, u.id),
+                    )
+        except LockNotAvailable as e:
+            raise Busy("documents are being written elsewhere, try again in a moment") from e
 
     @property
     def lock(self) -> asyncio.Lock:

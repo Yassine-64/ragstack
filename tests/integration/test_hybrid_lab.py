@@ -150,6 +150,60 @@ async def test_a_project_whose_folder_is_away_is_remembered(graph_container, tmp
     assert [d.name for d in (await Projects(graph_container, bundle).lab(mine)).sample.docs] == ["a.md"]
 
 
+def folder_project(path: Path, group: str) -> None:
+    path.mkdir(exist_ok=True)
+    (path / "a.md").write_text("hello")
+    users = [{"id": "alice", "groups": [group]}]
+    docs = [{"file": "a.md", "groups": [group]}]
+    (path / "manifest.json").write_text(json.dumps({"tenant": "x", "users": users, "docs": docs}))
+
+
+async def test_a_changed_manifest_leaves_no_old_group_behind(graph_container, tmp_path):  # noqa: F811
+    bundle, folder = tmp_path / "bundle", tmp_path / "docs"
+    bundle.mkdir()
+    (bundle / "manifest.json").write_text(json.dumps({"tenant": "ex", "users": [], "docs": []}))
+    folder_project(folder, "hr")
+    title = f"p-{uuid.uuid4().hex[:8]}"
+    mine = await Projects(graph_container, bundle).add("folder", "hybrid", title, str(folder))
+    async for _ in (await Projects(graph_container, bundle).lab(mine)).index(graph=False):
+        pass
+    folder_project(folder, "sales")
+    again = Projects(graph_container, bundle)
+    await again.reset(mine)
+    async for _ in (await again.lab(mine)).index(graph=False):
+        pass
+    assert (await graph_container.access.resolve(mine, "alice")).group_ids == {"sales"}
+    await again.delete(mine)
+    assert await again.add("folder", "hybrid", title, str(folder)) == mine  # nothing of it was left
+
+
+async def test_a_reset_without_the_folder_keeps_groups_the_lab_never_gave(graph_container, tmp_path):  # noqa: F811
+    bundle, folder = tmp_path / "bundle", tmp_path / "docs"
+    bundle.mkdir()
+    (bundle / "manifest.json").write_text(json.dumps({"tenant": "ex", "users": [], "docs": []}))
+    folder_project(folder, "hr")
+    first = Projects(graph_container, bundle)
+    mine = await first.add("folder", "hybrid", f"p-{uuid.uuid4().hex[:8]}", str(folder))
+    async for _ in (await first.lab(mine)).index(graph=False):
+        pass
+    await graph_container.access.ensure_user(mine, "bob", ["finance"])
+    folder.rename(tmp_path / "away")
+    await Projects(graph_container, bundle).reset(mine)
+    assert (await graph_container.access.resolve(mine, "bob")).group_ids == {"finance"}
+    assert (await graph_container.access.resolve(mine, "alice")).group_ids == frozenset()
+
+
+async def test_a_document_from_elsewhere_cannot_be_deleted_here(client, graph_container, tmp_path):  # noqa: F811
+    (tmp_path / "real.txt").write_text("Acme makes tnt.")
+    real = f"real-{uuid.uuid4().hex[:8]}"
+    await graph_container.ingest_document(
+        tmp_path / "real.txt", real, everyone=True, metadata={"lab": "chemistry"}
+    )
+    r = await client.delete("/api/doc", params={"project": real, "name": "real.txt"})
+    assert r.status_code == 403
+    assert await graph_container.chunks.count(real) == 1
+
+
 def test_two_documents_with_one_name_are_refused(tmp_path):
     for group in ("public", "hr"):
         (tmp_path / group).mkdir()
