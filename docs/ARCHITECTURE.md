@@ -60,6 +60,11 @@ Hybrid search is one statement: resolve the caller's principals → `visible` CT
 dense top-N and sparse top-N restricted to `visible` → returned together with both ranks. RRF
 happens in the application layer so the fusion rule is unit-testable and swappable.
 
+The dense branch scans the HNSW index iteratively (pgvector 0.8 or newer), so the ACL can drop rows and the
+search still fills `dense_k`. Known limit: a scan gives up after `hnsw.max_scan_tuples` (20,000) rows. A
+user who can read well under 1% of a very large table can still get fewer hits; raise that setting or
+partition by tenant.
+
 The sparse branch is BM25 from ParadeDB `pg_search` (Tantivy inside Postgres), matched with
 `|||` so raw user text is tokenized, never parsed as query syntax. Known limit: BM25 corpus
 statistics (IDF) are computed over the whole `chunks` table, not per tenant. Rankings stay
