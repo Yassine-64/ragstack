@@ -8,6 +8,7 @@ log = logging.getLogger(__name__)
 
 # Gemini counts its thinking tokens against max_output_tokens. Callers size max_tokens for the visible reply
 # (80 for the grader, 64 for the judge), so without this room a thinking model stops before it writes a word.
+# So max_tokens is not a hard cap here: a reply that rambles can run up to this much longer.
 _THINKING_ROOM = 4096
 
 
