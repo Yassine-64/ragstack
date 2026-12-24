@@ -39,11 +39,8 @@ class GraphIndexer:
             return await self.openie.extract(chunk.text)
 
     async def _extract_or_skip(self, chunks: list[Chunk]) -> list[list[Triple] | None]:
-        """A chunk the provider refuses must not hold up the others. If it refuses all of them, it is down."""
+        """A chunk the provider refuses must not hold up the others: it is logged and stays pending."""
         replies = await asyncio.gather(*(self._extract(c) for c in chunks), return_exceptions=True)
-        errors = [r for r in replies if isinstance(r, BaseException)]
-        if errors and len(errors) == len(chunks) > 1:
-            raise errors[0]
         for chunk, reply in zip(chunks, replies, strict=True):
             if isinstance(reply, BaseException):
                 log.warning("chunk %s: %s: %s", chunk.id, type(reply).__name__, reply)
@@ -99,7 +96,8 @@ class GraphIndexer:
 
     async def build(self, tenant_id: str, batch_size: int = 32) -> tuple[int, int]:
         """Index every chunk of the tenant that has no graph, batch by batch, so a stopped run resumes.
-        Returns (chunks indexed, chunks that failed)."""
+        Returns (chunks indexed, chunks that failed). Stops at a full batch of failures: that is a provider
+        that is down, and the rest would fail the same way."""
         done = failed = 0
         after = ""
         while chunks := await self.store.pending(tenant_id, after, batch_size):
@@ -107,5 +105,7 @@ class GraphIndexer:
             await self.save(tenant_id, batch)
             done += len(batch.chunk_ids)
             failed += len(chunks) - len(batch.chunk_ids)
+            if not batch.chunk_ids and len(chunks) == batch_size:
+                break
             after = chunks[-1].id
         return done, failed

@@ -124,11 +124,16 @@ def test_support_is_matched_by_text_when_titles_repeat(tmp_path, monkeypatch):
     assert json.loads((out / "meta.json").read_text())["questions_dropped"] == 1
 
 
-def test_the_build_leaves_refusal_unscored_when_a_readable_passage_states_the_answer(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("title", "text"), [("T", "Paris it is"), ("Paris", "a city, part")])
+def test_the_build_leaves_refusal_unscored_when_a_readable_passage_states_the_answer(
+    tmp_path, monkeypatch, title, text
+):
     def load(dataset, raw_dir):
-        passages = [sources.Passage(f"m-{i}", f"T{i}", "Paris it is") for i in range(40)]
+        passages = [sources.Passage(f"m-{i}", f"{title} {i}", text) for i in range(40)]
         questions = [
-            sources.Question(f"q{i}", "where?", ["Paris"], [f"T{i}", f"T{i + 1}"], [f"T{i}", f"T{i + 1}"])
+            sources.Question(
+                f"q{i}", "where?", ["Paris"], *[[f"{title} {i}", f"{title} {i + 1}"]] * 2
+            )
             for i in range(39)
         ]
         return questions, passages

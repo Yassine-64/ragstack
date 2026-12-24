@@ -81,7 +81,7 @@ def build(
         wanted = {t for q, _ in usable for t in (*q.context_titles, *q.support_titles)}
         corpus = [p for p in passages if p.title in wanted]
     audiences = {p.id: acl.audience(p.id, seed, public_share) for p in corpus}
-    texts = {p.id: p.text for p in corpus}
+    texts = {p.id: f"{p.title}\n{p.text}" for p in corpus}  # what a reader of the stored file sees
 
     out = out_root / f"{dataset}-{size}"
     if out.exists():
