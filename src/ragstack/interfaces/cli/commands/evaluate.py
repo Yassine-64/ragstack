@@ -38,6 +38,17 @@ def evaluate(
         runs = []
         for cfg in configs:
             sub = c.with_config(cfg)
+            if cfg.graph.enabled:  # without its graph a chunk is found by dense search only: not the method
+                for tenant in sorted({case.tenant_id for case in cases}):
+                    pending = await sub.graph_store.count_pending(tenant)
+                    if pending:
+                        typer.echo(
+                            f"{cfg.name} needs a graph, and {pending} chunks of {tenant} have none. "
+                            f"Run: ragstack graph build --tenant {tenant}",
+                            err=True,
+                        )
+                        if pending > 0.01 * await sub.chunks.count(tenant):  # a few that never parse are fine
+                            raise typer.Exit(code=1)
             run_ = await sub.eval_runner().run(cfg.name, cfg.model_dump(), cases, stats)
             runs.append(run_)
             out.mkdir(parents=True, exist_ok=True)

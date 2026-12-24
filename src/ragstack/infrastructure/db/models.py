@@ -41,6 +41,7 @@ async def register_model(pool: AsyncConnectionPool, name: str, dimension: int) -
             f"chunk_id text PRIMARY KEY REFERENCES chunks (id) ON DELETE CASCADE, "
             f"embedding vector({int(dimension)}) NOT NULL)"
         )
+        await conn.execute("SELECT create_graph_vectors(%s, %s)", (model_id, int(dimension)))
         return model_id
 
 
@@ -86,10 +87,11 @@ async def embedded_chunks(pool: AsyncConnectionPool, model_id: int) -> tuple[int
 
 
 async def activate(pool: AsyncConnectionPool, model_id: int) -> None:
-    """Makes the model active if every chunk has a vector in its table. Writers are blocked while it checks
-    and flips, so no chunk can slip in between. Restart the API on the new model afterwards."""
+    """Makes the model active if every chunk, and every phrase and fact of the graph, has its vector. Writers
+    are blocked while it checks and flips, so nothing can slip in between. Restart the API on the new model
+    afterwards."""
     async with pool.connection() as conn:
-        await conn.execute("LOCK TABLE chunks IN SHARE MODE")
+        await conn.execute("LOCK TABLE chunks, graph_phrases, graph_facts IN SHARE MODE")
         cur = await conn.execute("SELECT status FROM embedding_models WHERE id = %s", (model_id,))
         row = await cur.fetchone()
         if row is None or row[0] != "building":
@@ -101,6 +103,14 @@ async def activate(pool: AsyncConnectionPool, model_id: int) -> None:
         missing = int((await cur.fetchone())[0])  # type: ignore[index]
         if missing:
             raise EmbeddingModelNotReady(f"{missing} chunks have no vector yet; run reembed again")
+        cur = await conn.execute(
+            f"SELECT (SELECT count(*) FROM graph_facts) - (SELECT count(*) FROM graph_fact_emb_{model_id}) + "
+            f"(SELECT count(*) FROM graph_phrases) "
+            f"- (SELECT count(*) FROM graph_phrase_emb_{model_id} WHERE linked)"
+        )
+        missing = int((await cur.fetchone())[0])  # type: ignore[index]
+        if missing:
+            raise EmbeddingModelNotReady(f"{missing} graph entries are not ready yet; run reembed again")
         await conn.execute("UPDATE embedding_models SET status = 'retired' WHERE status = 'active'")
         await conn.execute("UPDATE embedding_models SET status = 'active' WHERE id = %s", (model_id,))
 
@@ -114,7 +124,10 @@ async def drop_model(pool: AsyncConnectionPool, model_id: int) -> None:
             raise ValueError(f"no model with id {model_id}")
         if row[0] == "active":
             raise ValueError("the active model cannot be dropped")
-        await conn.execute(f"DROP TABLE IF EXISTS {embedding_table(model_id)}")
+        await conn.execute(
+            f"DROP TABLE IF EXISTS {embedding_table(model_id)}, graph_phrase_emb_{int(model_id)}, "
+            f"graph_fact_emb_{int(model_id)}, graph_synonyms_{int(model_id)}"
+        )
         await conn.execute("DELETE FROM embedding_models WHERE id = %s", (model_id,))
 
 
