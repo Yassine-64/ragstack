@@ -146,7 +146,11 @@ class Container:
             from ragstack.infrastructure.llm.google import GoogleAiLLM
 
             return GoogleAiLLM(s.google_api_key, s.google_model)
-        if s.llm not in {"scripted", "anthropic", "openai", "google"}:
+        if s.llm == "claude-code":
+            from ragstack.infrastructure.llm.claude_code import ClaudeCodeLLM
+
+            return ClaudeCodeLLM(s.claude_code_model, s.claude_code_bin)
+        if s.llm not in {"scripted", "anthropic", "openai", "google", "claude-code"}:
             log.warning("unknown llm %r, using scripted", s.llm)
         elif s.llm != "scripted":
             log.warning("no API key for llm=%s, using the scripted offline LLM", s.llm)
@@ -161,6 +165,10 @@ class Container:
             from ragstack.infrastructure.llm.google import GoogleAiLLM
 
             return GoogleAiLLM(s.google_api_key, s.judge_model)
+        if s.judge_model and s.llm == "claude-code":
+            from ragstack.infrastructure.llm.claude_code import ClaudeCodeLLM
+
+            return ClaudeCodeLLM(s.judge_model, s.claude_code_bin)
         if s.judge_model and s.anthropic_api_key:
             from ragstack.infrastructure.llm.anthropic import AnthropicLLM
 
