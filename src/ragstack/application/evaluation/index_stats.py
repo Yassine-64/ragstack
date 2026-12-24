@@ -1,7 +1,8 @@
 """Optional indexing cost and time, reported next to per-query cost and latency.
 
 Graph methods pay LLM tokens and minutes when they index, so a query-only cost hides most of the
-bill. Whatever builds an index writes one JSON file with these keys, and `ragstack eval` merges it.
+bill. `ragstack ingest` and `ragstack graph build` add what they spent to one JSON file with these keys, and
+`ragstack eval` merges it.
 """
 
 from __future__ import annotations
@@ -9,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+
+from ragstack.application.metering import cost_usd
 
 INDEX_KEYS = ("index_cost_usd", "index_seconds", "index_tokens_in", "index_tokens_out")
 
@@ -30,3 +33,12 @@ def load_index_stats(path: Path) -> dict[str, float]:
 def merge_index_stats(metrics: dict[str, float], stats: dict[str, float] | None) -> None:
     if stats:
         metrics.update(stats)
+
+
+def add_index_stats(path: Path, tokens_in: int, tokens_out: int, seconds: float) -> None:
+    """Adds one indexing run to the file, so a corpus indexed in several runs reports their sum."""
+    spent = (cost_usd(tokens_in, tokens_out), seconds, float(tokens_in), float(tokens_out))
+    before = load_index_stats(path) if path.exists() else {}
+    total = {key: before.get(key, 0.0) + value for key, value in zip(INDEX_KEYS, spent, strict=True)}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(total, indent=2) + "\n", encoding="utf-8")

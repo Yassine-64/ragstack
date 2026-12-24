@@ -15,13 +15,15 @@ from ragstack.application.config import RetrievalConfig
 from ragstack.application.evaluation import EvalRunner
 from ragstack.application.evaluation.judge import Judge
 from ragstack.application.generation import EvidenceGrader, GroundedAnswerer
-from ragstack.application.ingestion import Contextualizer, IngestionPipeline
-from ragstack.application.retrieval import QueryPlanner, RetrievalPipeline
+from ragstack.application.ingestion import Contextualizer, GraphIndexer, IngestionPipeline, OpenIE
+from ragstack.application.metering import MeteredLLM
+from ragstack.application.retrieval import GraphSearchIndex, QueryPlanner, RetrievalPipeline
 from ragstack.application.use_cases import Ask, IngestDocument, Search
-from ragstack.domain.ports import LLM, DocumentParser, Embedder, Reranker
+from ragstack.domain.ports import LLM, DocumentParser, Embedder, Reranker, SearchIndex
 from ragstack.infrastructure.config.settings import Settings
 from ragstack.infrastructure.db.engine import active_model_id, embedding_table, make_pool, migrate
 from ragstack.infrastructure.db.models import embedded_chunks
+from ragstack.infrastructure.repositories.graph import PostgresGraph
 from ragstack.infrastructure.repositories.postgres import (
     PostgresAccess,
     PostgresAudit,
@@ -65,6 +67,12 @@ class Container:
                     chunks - vectors,
                     chunks,
                     self.embedder.name,
+                )
+            if self.config.graph.enabled and (pending := await self.graph_store.count_pending()):
+                log.warning(
+                    "%d chunks have no graph, so graph retrieval finds them only through dense search. "
+                    "Run `ragstack graph build` for their tenants.",
+                    pending,
                 )
 
     async def stop(self) -> None:
@@ -204,15 +212,38 @@ class Container:
         return PostgresEvals(self._pool())
 
     @cached_property
-    def index(self) -> PostgresHybridSearch:
+    def graph_store(self) -> PostgresGraph:
+        assert self.model_id is not None, "call Container.start() first"
+        g = self.config.graph
+        return PostgresGraph(self._pool(), self.model_id, g.synonym_threshold, g.synonym_k)
+
+    @cached_property
+    def hybrid(self) -> PostgresHybridSearch:
         return PostgresHybridSearch(self._pool(), self.embedder.dimension, self.embedding_table)
+
+    @cached_property
+    def index(self) -> SearchIndex:
+        """Hybrid search, or HippoRAG 2 over it when `graph.enabled`."""
+        if self.config.graph.enabled:
+            return GraphSearchIndex(self.hybrid, self.graph_store, self.llm, self.config.graph)
+        return self.hybrid
 
     # ---- pipelines & use cases -----------------------------------------------------------
     @cached_property
+    def index_llm(self) -> MeteredLLM:
+        """The LLM as indexing uses it: its totals are what this process spent on building the index."""
+        return MeteredLLM(self.llm)
+
+    @cached_property
+    def graph_indexer(self) -> GraphIndexer:
+        return GraphIndexer(OpenIE(self.index_llm), self.embedder, self.graph_store)
+
+    @cached_property
     def ingestion(self) -> IngestionPipeline:
-        ctx = Contextualizer(self.llm) if self.config.chunking.contextual else None
+        ctx = Contextualizer(self.index_llm) if self.config.chunking.contextual else None
+        graph = self.graph_indexer if self.config.graph.enabled else None
         return IngestionPipeline(
-            self.parsers, self.embedder, self.documents, self.chunks, ctx, self.config.chunking
+            self.parsers, self.embedder, self.documents, self.chunks, ctx, self.config.chunking, graph=graph
         )
 
     @cached_property

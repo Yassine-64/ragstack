@@ -38,6 +38,7 @@ filtered out after retrieval, it was never retrieved, never ranked, never logged
 | grounded generation | every `[n]` must name a passage the model was actually shown, else it is dropped; an answer left with no valid citation is refused, as is weak evidence or `NOT_IN_DOCS`. Whether the cited passage *supports* the sentence is measured by the eval judge (citation precision), not checked at runtime |
 | audit | every question and every chunk shown to whom; `GET /v1/documents/{id}/exposures` |
 | evals | recall@k, MRR, nDCG, faithfulness, citation precision, correctness, refusal correctness, **leak rate**, latency, cost; configs compared in one table; any leak fails CI |
+| graph retrieval | optional HippoRAG 2 (`graph.enabled`): an LLM extracts facts at ingest, and Personalized PageRank walks only the facts the asking user may read |
 | provenance | ingestion through docparse: each chunk keeps page + normalized bbox, so a citation points at a rectangle on a page |
 
 ## Architecture
@@ -52,7 +53,7 @@ src/ragstack/
 ├── infrastructure/    db (schema, pool, migrations), repositories (Postgres + the hybrid CTE),
 │                      embeddings (fastembed, OpenAI, hashing), rerankers (fastembed, Cohere, lexical),
 │                      llm (Anthropic, OpenAI, Google, scripted), parsers (docparse, text), di container
-└── interfaces/        FastAPI (documents, ask, search, health) · Typer CLI (ingest, ask, search, eval, user, models)
+└── interfaces/        FastAPI (documents, ask, search, health) · Typer CLI (ingest, ask, search, eval, user, models, graph)
 ```
 
 Dependency rule: arrows point inward. The domain imports nothing from the project. Every engine
@@ -145,6 +146,22 @@ since the switch), `activate`, restart the API.
 
 If startup logs that some chunks have no vector from the active model, run `ragstack models reembed`
 with the active model configured. It embeds only the missing ones and the model stays active.
+
+## Graph retrieval
+
+[`evals/configs/graph/hipporag2.yaml`](evals/configs/graph/hipporag2.yaml) turns on HippoRAG 2
+([paper](https://arxiv.org/abs/2502.14802)): facts extracted from each chunk form a graph, and a question is
+answered from the passages that a walk over that graph ranks highest. It is meant for questions that need
+facts from several passages. It has not been measured here yet.
+
+```bash
+ragstack ingest docs/*.md --everyone --config evals/configs/graph/hipporag2.yaml   # new documents
+ragstack graph build --tenant default                  # documents that are already stored
+ragstack ask "..." --user alice --config evals/configs/graph/hipporag2.yaml
+```
+
+Extraction costs two LLM calls per chunk, and each search one more. `graph build` only does chunks that have
+no graph, so running it again finishes a stopped run and retries the chunks that failed.
 
 ## Upgrading an existing database
 
@@ -269,7 +286,7 @@ column is left out here rather than guessed.
 Five public QA sets, in the slices HippoRAG 2 reports on (its
 [Hugging Face dataset](https://huggingface.co/datasets/osunlp/HippoRAG_2)). They test whether
 retrieval can chain facts across passages, and, with the access layer below, what permissions do to
-those chains. This section adds the data and the evals. It adds no graph retriever.
+those chains. The [graph retriever](#graph-retrieval) is compared on them like any other config, as shown below.
 
 ```bash
 make hotpotqa SIZE=smoke      # 50 questions, quick check
@@ -306,10 +323,18 @@ question itself names ("A or B?") and yes/no answers never count as stated. A us
 about 55% of passages, so most restricted multi-hop cases have a locked hop by design. Each result row
 keeps the case's tags, with `n_support=<k>` and `n_locked=<k>`, for splitting further.
 
-**Indexing cost.** Per-query cost and latency are always reported. Methods that build an index with
-an LLM can write a JSON file with `index_cost_usd`, `index_seconds`, `index_tokens_in` and
-`index_tokens_out` and pass it with `ragstack eval --index-stats stats.json`. The table then shows
-index cost and time as extra columns. Nothing in this repository writes that file yet.
+**Graph retrieval and indexing cost.** The graph config is not in `evals/configs`, because every config there
+runs on an index without a graph. To compare it, build the graph of a seeded tenant, then run it alone:
+
+```bash
+ragstack graph build --tenant mh-musique-smoke-s7-p0.4 --index-stats .data/musique-graph.json
+ragstack eval .data/multihop/musique-smoke/golden.jsonl --tag baseline \
+  --config evals/configs/graph/hipporag2.yaml --index-stats .data/musique-graph.json
+```
+
+`--index-stats` on `graph build` and `ingest` adds up the cost, time and tokens of indexing in a JSON file
+(`index_cost_usd`, `index_seconds`, `index_tokens_in`, `index_tokens_out`). With it, `ragstack eval` shows
+index cost and time next to the cost and latency per query, which are always reported.
 
 **Not measured here yet:** NQ and PopQA beyond the unit tests, token F1 and exact match (correctness uses the LLM judge), and any
 result numbers. Check each source dataset's licence before redistributing data; nothing is
@@ -320,7 +345,7 @@ committed to this repository.
 - [x] hybrid search with ACL in the statement, RRF, reranking, sibling expansion
 - [x] contextual chunks, query rewrite / multi-query / HyDE, agentic grade-rewrite-retry
 - [x] grounded answers, citation references checked against shown evidence, refusal, audit trail
-- [x] eval harness with leak gate in CI; 17 tests against real pgvector
+- [x] eval harness with leak gate in CI; integration tests against real pgvector and BM25
 - [x] BEIR adapter (`make beir`), SciFact table above; real BM25 via ParadeDB `pg_search`
 - [ ] reranker that helps on SciFact (bge-reranker on a GPU, or Cohere), full 300-claim run
 - [x] FinanceBench: six real 10-Ks via docparse, page-level recall, cross-company ACL cases
@@ -328,7 +353,8 @@ committed to this repository.
 - [ ] ablation of `claude-retrieval`: drop each part, keep only what pays for its latency
 - [ ] scale benchmark: millions of synthetic chunks, many tenants, ACL selectivity vs HNSW plans
 - [ ] judge calibration: 50 human-labelled cases, Cohen's κ against the LLM judge
-- [ ] knowledge-graph retrieval mode (LightRAG-style local/global) behind the same `SearchIndex` port
+- [x] graph retrieval (HippoRAG 2) behind the same `SearchIndex` port, walking only what the user may read
+- [ ] HippoRAG 2 measured on the multi-hop sets against `hybrid-rerank`
 - [ ] streaming answers, Redis cache for repeated questions
 
 ## Development
