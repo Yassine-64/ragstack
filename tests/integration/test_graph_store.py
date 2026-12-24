@@ -2,6 +2,7 @@
 
 import asyncio
 import uuid
+from dataclasses import replace
 
 import psycopg
 import pytest
@@ -140,6 +141,8 @@ async def test_a_synonym_edge_needs_both_ends_visible_and_never_crosses_tenants(
     assert await scalar(pool, "SELECT count(*) FROM graph_synonyms_1") >= 1  # stored, but not for Ann
     assert (await graph.subgraph(ANN)).synonym_edges == []
     assert (await graph.subgraph(other)).synonym_edges == []
+    bob = Principal(tenant_id="t", user_id="bob")  # sees only the other end, so both halves are checked
+    assert (await graph.subgraph(bob)).synonym_edges == []
     crossing = (
         "SELECT count(*) FROM graph_synonyms_1 y JOIN graph_phrases a ON a.id = y.a "
         "JOIN graph_phrases b ON b.id = y.b WHERE a.tenant_id <> b.tenant_id"
@@ -163,6 +166,30 @@ async def test_a_fact_repeated_in_many_chunks_takes_one_place(pool):
     await graph.add("t", batch("paris", ("Quartz Ltd", "is based in", "Paris")))
     facts = await graph.top_facts(ANN, OLD.vector("Acme is a firm"), 2)
     assert [f.triple.object for f in facts] == ["a firm", "Paris"]
+
+
+async def test_nearer_facts_the_user_may_not_read_do_not_crowd_out_theirs(pool):
+    """The vector index knows no permissions: it must go on past the hidden facts to the visible ones."""
+    await store_chunk(pool, "secret", user="bob")
+    await store_chunk(pool, "open")
+    graph = PostgresGraph(pool, 1)
+
+    def facts(cid: str, n: int, tilt: float) -> GraphBatch:
+        b = batch(cid, *((f"{cid} {i}", "is", "a firm") for i in range(n)))
+        near = [replace(f, vector=[1.0, tilt, i / 1e4]) for i, f in enumerate(b.facts)]
+        return replace(b, facts=near)
+
+    await graph.add("t", facts("secret", 600, 0.0))
+    await graph.add("t", facts("open", 10, 1.0))
+    async with pool.connection() as conn:  # as on a table large enough for the planner to use the index
+        await conn.execute("ALTER DATABASE " + conn.info.dbname + " SET enable_seqscan = off")
+        await conn.execute("ALTER DATABASE " + conn.info.dbname + " SET enable_sort = off")
+    fresh = make_pool(pool.conninfo)
+    await fresh.open()
+    try:
+        assert len(await PostgresGraph(fresh, 1).top_facts(ANN, [1.0, 0.0, 0.0], 5)) == 5
+    finally:
+        await fresh.close()
 
 
 async def test_a_chunk_is_pending_until_it_was_read_and_is_never_added_twice(pool):

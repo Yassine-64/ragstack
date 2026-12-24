@@ -61,6 +61,7 @@ JOIN chunks c ON c.id = x.id
 JOIN visible v ON v.id = c.document_id
 LEFT JOIN dense d ON d.id = x.id
 LEFT JOIN sparse s ON s.id = x.id
+ORDER BY d.rank NULLS LAST, s.rank  -- graph search returns this list as it is when no fact survives
 """
 )
 

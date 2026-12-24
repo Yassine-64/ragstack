@@ -139,19 +139,21 @@ async def test_build_does_what_is_pending_and_a_second_run_retries_only_what_fai
     assert await indexer.build("t") == (0, 0)
 
 
-async def test_build_carries_on_past_a_chunk_the_provider_refuses_but_not_when_it_is_down():
+async def test_build_carries_on_past_a_chunk_the_provider_refuses_and_stops_when_it_is_down():
     class Llm(ScriptLLM):
         refused = ("passage 1",)
 
         async def complete(self, messages, max_tokens=1024, temperature=0.0):
+            reply = await super().complete(messages, max_tokens, temperature)
             if messages[-1].content.endswith(self.refused):
                 raise TimeoutError("refused")
-            return await super().complete(messages, max_tokens, temperature)
+            return reply
 
     llm, store = Llm("[]", '{"triples": []}'), Store(chunks(4))
     indexer = GraphIndexer(OpenIE(llm), Embedder(), store)
     assert await indexer.build("t") == (3, 1)
+    assert await indexer.build("t") == (0, 1)  # only the refused one is left: still a count, not a crash
 
-    llm.refused, store.added = ("0", "1", "2", "3"), []
-    with pytest.raises(TimeoutError):
-        await indexer.build("t")
+    llm.refused, llm.calls, store.added = ("0", "1", "2", "3"), [], []
+    assert await indexer.build("t", batch_size=2) == (0, 2)
+    assert len(llm.calls) == 2  # the second batch was not tried
