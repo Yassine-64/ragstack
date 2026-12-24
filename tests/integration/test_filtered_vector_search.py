@@ -52,5 +52,10 @@ async def test_dense_search_fills_dense_k_through_the_index(container, tenant):
     rng = random.Random(7)
     await fill(container, tenant, "ann", 400, rng)
     await fill(container, f"{tenant}-small", "bo", 30, rng)
-    assert await dense_hits(container, tenant, "ann", 100, rng) == 100
-    assert await dense_hits(container, f"{tenant}-small", "bo", 100, rng) == 30
+    try:
+        assert await dense_hits(container, tenant, "ann", 100, rng) == 100
+        assert await dense_hits(container, f"{tenant}-small", "bo", 100, rng) == 30
+    finally:  # leave no vectors behind: on a reused database they would crowd the next run's index
+        async with container.pool.connection() as conn:
+            both = [tenant, f"{tenant}-small"]
+            await conn.execute("DELETE FROM documents WHERE tenant_id = ANY(%s)", (both,))
