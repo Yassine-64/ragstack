@@ -213,7 +213,7 @@ class Projects:
             raise PermissionError("documents of the examples are fixed")
         lab = await self.lab(project)
         rows = await lab.rows(
-            "SELECT id, metadata ? 'lab' AS ours FROM documents "
+            "SELECT id, metadata @> '{\"lab\": true}' AS ours FROM documents "
             "WHERE tenant_id = %(t)s AND source_name = %(n)s AND deleted_at IS NULL",
             {"t": lab.sample.tenant, "n": name},
         )
@@ -234,7 +234,7 @@ class Projects:
             meta = self._meta.get(t, {})
             method = meta.get("method") or ("graph" if st["facts"] > 0 else "hybrid")
             indexed = sum(1 for d in st["docs"] if d["indexed"])
-            whole = indexed == len(lab.sample.docs)
+            whole = indexed == len(st["docs"])
             ready = st["facts"] > 0 if method == "graph" else st["chunks"] > 0 and whole
             out.append(
                 {
@@ -242,7 +242,7 @@ class Projects:
                     "title": meta.get("title", t),
                     "method": method,
                     "source": meta.get("source", "database"),
-                    "documents": len(lab.sample.docs),
+                    "documents": len(st["docs"]),
                     "indexed": indexed,
                     "chunks": st["chunks"],
                     "facts": st["facts"],

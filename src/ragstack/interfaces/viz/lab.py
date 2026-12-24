@@ -4,6 +4,7 @@ Every event carries `t_ms` (since the job started) and `dt_ms` (since the previo
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
@@ -41,6 +42,10 @@ SELECT
  (SELECT count(*) FROM graph_synonyms___M__ y JOIN graph_phrases p ON p.id = y.a
    WHERE p.tenant_id = %(t)s) AS synonyms,
  (SELECT count(*) FROM users WHERE tenant_id = %(t)s) AS users
+"""
+_DELETED = """
+SELECT source_name AS name FROM documents WHERE tenant_id = %(t)s GROUP BY source_name
+HAVING bool_and(deleted_at IS NOT NULL)
 """
 _DOCS = """
 SELECT d.source_name AS name, count(f.id) AS facts,
@@ -223,6 +228,7 @@ class Lab:
         t = {"t": self.sample.tenant}
         counts = (await self.rows(_COUNTS.replace("__M__", str(self.c.model_id)), t))[0]
         indexed = {r["name"]: r for r in await self.rows(_DOCS, t)}
+        deleted = {r["name"] for r in await self.rows(_DELETED, t)}  # by hand, so indexing leaves them out
         docs = [
             {
                 "name": d.name,
@@ -233,19 +239,21 @@ class Lab:
                 "facts": indexed[d.name]["facts"] if d.name in indexed else 0,
             }
             for d in self.sample.docs
+            if d.name not in deleted
         ]
         return {**counts, "docs": docs}
 
     async def clear(self) -> None:
         """Delete everything the lab stored for this project. The caller holds the project's lock."""
-        users = [u.id for u in self.sample.users]
         t = self.sample.tenant
         assert self.c.pool is not None
         async with self.c.pool.connection() as conn:  # one transaction: all of it or nothing
+            await conn.execute("LOCK TABLE documents IN SHARE ROW EXCLUSIVE MODE")  # none arrives in between
             cur = await conn.execute(
-                "SELECT count(*) FROM documents WHERE tenant_id = %s AND NOT metadata ? 'lab'", (t,)
+                "SELECT 1 FROM documents WHERE tenant_id = %s AND NOT metadata @> %s::jsonb LIMIT 1",
+                (t, json.dumps(LAB)),
             )
-            if (await cur.fetchone() or (1,))[0]:
+            if await cur.fetchone() is not None:
                 raise PermissionError(
                     f"{t} holds documents that were not added in the lab, so it is left alone"
                 )
@@ -253,10 +261,16 @@ class Lab:
                 "DELETE FROM documents WHERE tenant_id = %s", (t,)
             )  # and chunks, grants, facts
             await conn.execute("DELETE FROM graph_phrases WHERE tenant_id = %s", (t,))
-            await conn.execute(
-                "DELETE FROM group_members WHERE tenant_id = %s AND user_id = ANY(%s)", (t, users)
-            )
-            await conn.execute("DELETE FROM users WHERE tenant_id = %s AND id = ANY(%s)", (t, users))
+            for u in self.sample.users:  # only what the sample gave them
+                await conn.execute(
+                    "DELETE FROM group_members WHERE tenant_id = %s AND user_id = %s AND group_id = ANY(%s)",
+                    (t, u.id, list(u.groups)),
+                )
+                await conn.execute(
+                    "DELETE FROM users u WHERE tenant_id = %s AND id = %s AND NOT EXISTS (SELECT 1 FROM "
+                    "group_members g WHERE g.tenant_id = u.tenant_id AND g.user_id = u.id)",
+                    (t, u.id),
+                )
 
     @property
     def lock(self) -> asyncio.Lock:
@@ -303,7 +317,8 @@ class Lab:
                 graph=indexer if graph else None,
             )
             before = await self.state()
-            docs = [d for d in s.docs if acls is None or d.acl in acls]
+            kept = {d["name"] for d in before["docs"]}
+            docs = [d for d in s.docs if d.name in kept and (acls is None or d.acl in acls)]
             emit("start", {"docs": len(docs), "state": before})
             for u in s.users:
                 await c.access.ensure_user(s.tenant, u.id, list(u.groups))

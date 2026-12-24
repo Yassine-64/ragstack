@@ -107,9 +107,21 @@ async def test_a_project_that_gained_other_documents_is_left_alone(client, graph
     """The list of projects is a local file, so a name in it can be a real tenant in this database."""
     await index(client)
     (tmp_path / "real.txt").write_text("Acme makes tnt.")
-    await graph_container.ingest_document(tmp_path / "real.txt", tenant, everyone=True)
+    await graph_container.ingest_document(
+        tmp_path / "real.txt", tenant, everyone=True, metadata={"lab": "chemistry"}
+    )
     assert (await client.post("/api/reset")).status_code == 403
     assert await graph_container.chunks.count(tenant) == 3
+
+
+async def test_reset_takes_back_only_what_the_sample_gave(client, graph_container, tenant):  # noqa: F811
+    await graph_container.access.ensure_user(tenant, "alice", ["finance"])
+    await index(client)
+    assert (await client.post("/api/reset")).status_code == 200
+    async with graph_container.pool.connection() as conn:
+        users = "SELECT id FROM users WHERE tenant_id = %s"
+        assert await (await conn.execute(users, (tenant,))).fetchall() == [("alice",)]
+    assert (await graph_container.access.resolve(tenant, "alice")).group_ids == {"finance"}
 
 
 async def test_reset_waits_its_turn_while_the_same_project_is_indexed(client, graph_container):  # noqa: F811

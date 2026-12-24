@@ -53,7 +53,7 @@ Open <http://127.0.0.1:8090>. Everything below is a button.
 
 - **Index** (in the Corpus panel) runs OpenIE on each passage and shows the entities, the triples and the timings per passage.
   The graph grows as passages arrive. **Reset** empties the project. The lab lists every tenant in the
-  database, but only removes documents that were added in it.
+  database, but only removes documents that were added in it, and the sample's users.
 - **Ask as** picks the user. **Ask** runs the question. The button next to it asks once as each user.
 - The graph is the chosen user's visible graph. Hover a node or a link for a card with its facts, passages
   and PageRank mass. Tick "show what this user cannot see" to draw the hidden part dashed.

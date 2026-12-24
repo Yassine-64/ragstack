@@ -2,11 +2,13 @@
 use, and settings change the LLM without ever echoing a key."""
 
 import json
+import uuid
 from pathlib import Path
 
 import pytest
 
 from ragstack.interfaces.viz.datasets import mixed_acl
+from ragstack.interfaces.viz.projects import Projects
 from ragstack.interfaces.viz.sample import load_sample
 from tests.integration.test_graph_acl import graph_container  # noqa: F401
 from tests.integration.test_lab import client, events  # noqa: F401
@@ -111,6 +113,41 @@ async def test_a_folder_cannot_bring_in_files_from_outside_it(client, tmp_path):
         (folder / "manifest.json").write_text(json.dumps(manifest))
         r = await client.post("/api/projects", json={"folder": str(folder), "title": f"Bad {i}"})
         assert r.status_code == 400
+
+
+async def test_a_deleted_document_stays_deleted_and_the_project_ready(client, tmp_path):  # noqa: F811
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    for name in ("a", "b"):
+        (folder / f"{name}.md").write_text(f"text {name}")
+    made = await client.post("/api/projects", json={"folder": str(folder), "title": f"D {uuid.uuid4().hex}"})
+    p = {"project": made.json()["id"]}
+
+    async def listed():
+        return next(x for x in (await client.get("/api/projects")).json() if x["id"] == p["project"])
+
+    assert not (await listed())["ready"]
+    await client.get("/api/index", params={**p, "graph": "false"})
+    assert (await client.delete("/api/doc", params={**p, "name": "a.md"})).status_code == 200
+    await client.get("/api/index", params={**p, "graph": "false"})  # does not bring it back
+    now = await listed()
+    assert (now["ready"], now["documents"], now["chunks"]) == (True, 1, 1)
+    assert (await client.delete(f"/api/projects/{p['project']}")).status_code == 200
+
+
+async def test_a_project_whose_folder_is_away_is_remembered(graph_container, tmp_path):  # noqa: F811
+    bundle, folder = tmp_path / "bundle", tmp_path / "docs"
+    bundle.mkdir()
+    folder.mkdir()
+    (bundle / "manifest.json").write_text(json.dumps({"tenant": "ex", "users": [], "docs": []}))
+    (folder / "a.md").write_text("hello")
+    mine = await Projects(graph_container, bundle).add("folder", "hybrid", "Mine", str(folder))
+    folder.rename(tmp_path / "away")
+    (tmp_path / "other").mkdir()
+    (tmp_path / "other" / "b.md").write_text("hello")
+    await Projects(graph_container, bundle).add("folder", "hybrid", "Other", str(tmp_path / "other"))
+    (tmp_path / "away").rename(folder)
+    assert [d.name for d in (await Projects(graph_container, bundle).lab(mine)).sample.docs] == ["a.md"]
 
 
 def test_two_documents_with_one_name_are_refused(tmp_path):
