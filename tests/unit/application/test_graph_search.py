@@ -219,3 +219,16 @@ async def test_the_ranking_uses_every_part_of_the_method():
 
 async def test_filter_max_caps_the_kept_facts():
     assert (await ranks(filter_max=1))["c2"] < (await ranks())["c2"]
+
+
+async def test_the_observer_sees_every_step_in_order():
+    steps: list[str] = []
+    base, store = FakeBase({"c1", "c2"}), FakeStore({"c1", "c2"})
+    for llm, expected in (
+        (FilterLLM(KEEP_BOTH), ["query", "dense", "facts", "filter", "subgraph", "seeds", "ppr", "result"]),
+        (FilterLLM([]), ["query", "dense", "facts", "filter", "fallback", "result"]),
+    ):
+        steps.clear()
+        idx = GraphSearchIndex(base, store, llm, GraphConfig(enabled=True), lambda s, _: steps.append(s))
+        await idx.search(principal(), "q", [1.0], 10, 0)
+        assert steps == expected

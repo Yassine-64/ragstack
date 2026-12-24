@@ -42,6 +42,16 @@ LIMIT %(k)s
 """
 )
 
+_ALL_FACTS = (
+    "WITH "
+    + VISIBLE_CTE
+    + """
+SELECT f.chunk_id, f.subject_id, f.object_id, f.subject, f.predicate, f.object
+FROM graph_facts f JOIN chunks c ON c.id = f.chunk_id JOIN visible v ON v.id = c.document_id
+ORDER BY f.id
+"""
+)
+
 _SUBGRAPH = (
     "WITH "
     + VISIBLE_CTE
@@ -260,6 +270,22 @@ class PostgresGraph:
             for r in list(distinct.values())[:k]
         ]
 
+    async def visible_facts(self, principal: Principal) -> list[FactHit]:
+        """Every fact the principal may read, with score 0. For showing a graph, not for search."""
+        async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(self._sql(_ALL_FACTS), _acl(principal))
+            rows = await cur.fetchall()
+        return [
+            FactHit(
+                chunk_id=r["chunk_id"],
+                triple=Triple(r["subject"], r["predicate"], r["object"]),
+                subject_id=r["subject_id"],
+                object_id=r["object_id"],
+                score=0.0,
+            )
+            for r in rows
+        ]
+
     async def subgraph(self, principal: Principal) -> SubGraph:
         async with self.pool.connection() as conn, conn.cursor() as cur:
             await cur.execute(self._sql(_SUBGRAPH), _acl(principal))
@@ -274,6 +300,6 @@ class PostgresGraph:
         if not chunk_ids:
             return []
         async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(_CHUNKS, {**_acl(principal), "ids": chunk_ids})
+            await cur.execute(self._sql(_CHUNKS), {**_acl(principal), "ids": chunk_ids})
             rows = await cur.fetchall()
         return [(_chunk(r), r["source_name"]) for r in rows]

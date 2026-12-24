@@ -7,6 +7,7 @@ import json
 import logging
 from typing import Any
 
+from ragstack.application.observer import Observer, usage
 from ragstack.domain.ports import LLM, ChatMessage, Triple
 from ragstack.domain.services.graph import normalize_phrase
 
@@ -112,15 +113,19 @@ def _triple_messages(passage: str, entities: list[str]) -> list[ChatMessage]:
 
 
 class OpenIE:
-    def __init__(self, llm: LLM, max_tokens: int = 4096) -> None:
+    def __init__(self, llm: LLM, max_tokens: int = 4096, observer: Observer | None = None) -> None:
         self.llm = llm
         self.max_tokens = max_tokens
+        self.observer = observer
 
     async def extract(self, passage: str) -> list[Triple] | None:
         """Triples of one passage, or None when the reply holds no list of triples. None means "ask again
         later", which an empty list does not: some passages state no fact."""
         ner = await self.llm.complete(_ner_messages(passage), max_tokens=self.max_tokens)
-        messages = _triple_messages(passage, _entities(ner.text))
+        entities = _entities(ner.text)
+        if self.observer:
+            self.observer("ner", {"passage": passage[:120], "entities": entities, **usage(ner)})
+        messages = _triple_messages(passage, entities)
         out = await self.llm.complete(messages, max_tokens=self.max_tokens)
         rows = _triple_rows(out.text)
         if rows is None:
@@ -132,4 +137,7 @@ class OpenIE:
                 s, p, o = (_clean(x) for x in row)
                 if normalize_phrase(s) and p and normalize_phrase(o):  # "$" and "-" would all be one node
                     triples.append(Triple(s, p, o))
+        if self.observer:
+            rows = [[t.subject, t.predicate, t.object] for t in triples]
+            self.observer("triples", {"passage": passage[:120], "triples": rows, **usage(out)})
         return triples

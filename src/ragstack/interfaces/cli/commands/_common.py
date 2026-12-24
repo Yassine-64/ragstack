@@ -21,7 +21,7 @@ def index_costs(c: Container, path: Path | None) -> Iterator[None]:
         yield
     finally:
         if path is not None:
-            add_index_stats(path, c.index_llm.tokens_in, c.index_llm.tokens_out, time.perf_counter() - t0)
+            add_index_stats(path, c.index_llm, time.perf_counter() - t0)
 
 
 def run[T](
