@@ -17,6 +17,7 @@ def evaluate(
     config: list[Path] = typer.Option(
         [], "--config", help="one or more RetrievalConfig YAMLs; default config when none"
     ),
+    tag: list[str] = typer.Option([], "--tag", help="run only the cases that carry every given tag"),
     out: Path = typer.Option(Path("evals/runs"), help="where to write results"),
     fail_on_leak: bool = typer.Option(True, help="exit 1 when any config leaks a forbidden document"),
     index_stats: Path | None = typer.Option(
@@ -27,7 +28,9 @@ def evaluate(
     ),
 ) -> None:
     """Run every config over the golden set, print the comparison table, write JSON results."""
-    cases = load_golden(golden)
+    cases = [c for c in load_golden(golden) if set(tag) <= set(c.tags)]
+    if not cases:
+        raise typer.BadParameter(f"no case in {golden} carries the tag(s) {tag}")
     configs = [load_config(p) for p in config] or [load_config(None)]
     stats = load_index_stats(index_stats) if index_stats else None
 

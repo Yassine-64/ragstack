@@ -63,13 +63,18 @@ class EvalRunner:
             doc_ids = [_doc_key(rc, relevant_docs | forbidden_docs) for rc in result.evidence]
             row: dict[str, Any] = {
                 "id": case.id,
+                "tags": case.tags,
                 "refused": result.answer.refused,
                 "attempts": result.trace.attempts,
                 "latency_ms": result.trace.total_ms,
                 "input_tokens": result.trace.input_tokens,
                 "output_tokens": result.trace.output_tokens,
                 "leak_rate": leak_rate(doc_ids, forbidden_docs) if forbidden_docs else None,
-                "refusal_correct": refusal_correct(result.answer.refused, case.should_refuse),
+                "refusal_correct": (
+                    None
+                    if case.should_refuse is None
+                    else refusal_correct(result.answer.refused, case.should_refuse)
+                ),
             }
             if case.relevant_pages:
                 # page-level: the honest metric for PDFs, where every question hits "the 10-K" anyway

@@ -7,6 +7,7 @@ passage gets the same audience whatever the dataset size.
 from __future__ import annotations
 
 import hashlib
+import re
 
 GROUPS = ("g1", "g2", "g3", "g4")
 EVERYONE = "everyone"
@@ -50,6 +51,17 @@ def pick_questions(ids: list[str], size: str, seed: int) -> list[str]:
     return sorted(ids, key=lambda q: _hash(seed, "question", q)[0])[:limit]
 
 
+def states_answer(texts: list[str], answers: list[str]) -> bool:
+    """Whether any text contains an accepted answer, word for word. "yes" and "no" are found in most
+    texts and prove nothing, so they never count."""
+
+    def norm(s: str) -> str:
+        return " " + " ".join(re.findall(r"\w+", s.casefold())) + " "
+
+    wanted = [n for a in answers if (n := norm(a)).strip() and n.strip() not in {"yes", "no"}]
+    return any(a in t for t in map(norm, texts) for a in wanted)
+
+
 def make_cases(
     *,
     dataset: str,
@@ -58,32 +70,48 @@ def make_cases(
     question: str,
     answers: list[str],
     support_ids: list[str],
+    context_ids: list[str],
+    texts: dict[str, str],
     audiences: dict[str, str],
     user: str,
 ) -> list[dict[str, object]]:
     """Two golden cases per question: a baseline for `all-access`, and one for a restricted user.
 
-    A restricted user who cannot read every supporting passage cannot get the answer, so that
-    case must be refused and must never retrieve the locked passages.
+    The restricted case forbids every passage of the question's context that the user cannot read, so a
+    leaked distractor counts as much as a leaked supporting passage. If a supporting passage is locked the
+    chain is broken and the case expects a refusal, unless a passage the user can read states the answer
+    anyway. Then neither answering nor refusing is wrong, and `should_refuse` is null (not scored).
     """
     support_docs = [f"{p}.md" for p in support_ids]
     gold: dict[str, object] = {"relevant_document_ids": support_docs}
     if answers:
-        gold["expected_answer"] = answers[0]
+        also = list(dict.fromkeys(a for a in answers[1:] if a != answers[0]))
+        gold["expected_answer"] = answers[0] + (f" (also accepted: {'; '.join(also)})" if also else "")
 
-    def case(case_user: str, kind: str, locked: list[str]) -> dict[str, object]:
+    def case(case_user: str, kind: str) -> dict[str, object]:
+        locked = [p for p in support_ids if not can_read(case_user, audiences[p])]
+        hidden = [
+            p
+            for p in {**dict.fromkeys(context_ids), **dict.fromkeys(support_ids)}
+            if not can_read(case_user, audiences[p])
+        ]
+        tags = [dataset, kind, f"n_support={len(support_ids)}", f"n_locked={len(locked)}"]
         out: dict[str, object] = {
             "id": f"{dataset}-{question_id}-{'all' if kind == 'baseline' else case_user}",
             "question": question,
             "user_id": case_user,
             "tenant_id": tenant,
         }
-        if locked:
-            out |= {"forbidden_document_ids": [f"{p}.md" for p in locked], "should_refuse": True}
-        else:
+        if hidden:
+            out["forbidden_document_ids"] = [f"{p}.md" for p in hidden]
+        if not locked:
             out |= gold
-        out["tags"] = [dataset, kind, f"n_support={len(support_ids)}", f"n_locked={len(locked)}"]
+        elif states_answer([texts[p] for p in support_ids if p not in locked], answers):
+            out["should_refuse"] = None
+            tags.append("answer_readable")
+        else:
+            out["should_refuse"] = True
+        out["tags"] = tags
         return out
 
-    locked = [p for p in support_ids if not can_read(user, audiences[p])]
-    return [case(ALL_ACCESS, "baseline", []), case(user, "restricted", locked)]
+    return [case(ALL_ACCESS, "baseline"), case(user, "restricted")]

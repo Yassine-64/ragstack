@@ -67,8 +67,23 @@ def test_seed_script(built):
     assert "T=mh-hotpotqa-smoke-s3-p0.4\n" in seed
     assert 'user all-access --tenant "$T" --group g1 --group g2 --group g3 --group g4' in seed
     assert 'user user-public --tenant "$T"' in seed
-    assert "--everyone" in seed and "--group g1" in seed
-    assert str((built / "corpus").resolve()) in seed
+    corpus = (built / "corpus").resolve()
+    ingests = {}  # folder -> the grant its passages get
+    for line in seed.splitlines():
+        if line.startswith("find "):
+            folder, grant = line.split()[1], line.split('--tenant "$T" ')[1].split(" >")[0]
+            ingests[folder] = grant
+    grants = {acl.EVERYONE: "--everyone", **{g: f"--group {g}" for g in acl.GROUPS}}
+    present = {d.name for d in corpus.iterdir()}
+    assert ingests == {f"{corpus}/{a}": grant for a, grant in grants.items() if a in present}
+
+
+def test_seed_script_names_only_folders_that_exist(tmp_path, monkeypatch):
+    monkeypatch.setattr(sources, "load", fake_load)
+    out = prepare.build("hotpotqa", "smoke", public_share=1.0, raw_dir=tmp_path / "raw", out_root=tmp_path)
+    assert (out / "seed.sh").read_text().count("find ") == 1
+    with pytest.raises(ValueError, match="public share"):
+        prepare.build("hotpotqa", "smoke", public_share=1.2, raw_dir=tmp_path / "raw", out_root=tmp_path)
 
 
 def test_same_seed_same_output_and_rebuild_is_clean(tmp_path, monkeypatch):
@@ -97,7 +112,7 @@ def test_support_is_matched_by_text_when_titles_repeat(tmp_path, monkeypatch):
     out = prepare.build("musique", "full", raw_dir=tmp_path / "raw", out_root=tmp_path)
     cases = [json.loads(line) for line in (out / "golden.jsonl").read_text().splitlines()]
     assert cases[0]["relevant_document_ids"] == ["m-1.md"]
-    assert set(cases[1].get("forbidden_document_ids", [])) <= {"m-1.md"}
+    assert "n_support=1" in cases[1]["tags"]
     assert json.loads((out / "meta.json").read_text())["questions_dropped"] == 1
 
 

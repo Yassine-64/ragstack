@@ -28,7 +28,8 @@ define MULTIHOP
 $(1):
 	python3 -m evals.multihop.prepare $(1) --size $(SIZE)
 	bash .data/multihop/$(1)-$(SIZE)/seed.sh
-	uv run ragstack eval .data/multihop/$(1)-$(SIZE)/golden.jsonl --out evals/runs-$(1)-$(SIZE) $(MULTIHOP_CONFIGS)
+	uv run ragstack eval .data/multihop/$(1)-$(SIZE)/golden.jsonl --tag baseline --out evals/runs-$(1)-$(SIZE)/baseline $(MULTIHOP_CONFIGS)
+	uv run ragstack eval .data/multihop/$(1)-$(SIZE)/golden.jsonl --tag restricted --out evals/runs-$(1)-$(SIZE)/restricted $(MULTIHOP_CONFIGS)
 endef
 $(foreach d,musique 2wiki hotpotqa nq popqa,$(eval $(call MULTIHOP,$(d))))
 run:     ; uv run ragstack serve --reload

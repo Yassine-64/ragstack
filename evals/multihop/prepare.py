@@ -17,7 +17,7 @@ from pathlib import Path
 from . import acl, sources
 
 
-def _seed_script(out: Path, tenant: str) -> str:
+def _seed_script(out: Path, tenant: str, audiences: set[str]) -> str:
     corpus = (out / "corpus").resolve()
     lines = [
         "#!/usr/bin/env bash",
@@ -34,8 +34,9 @@ def _seed_script(out: Path, tenant: str) -> str:
         folder = shlex.quote(str(corpus / audience))
         return f"find {folder} -name '*.md' -print0 | xargs -0 -r -n 500 $R ingest --tenant \"$T\" {grant} > /dev/null"
 
-    lines.append(ingest(acl.EVERYONE, "--everyone"))
-    lines += [ingest(g, f"--group {g}") for g in acl.GROUPS]
+    if acl.EVERYONE in audiences:
+        lines.append(ingest(acl.EVERYONE, "--everyone"))
+    lines += [ingest(g, f"--group {g}") for g in acl.GROUPS if g in audiences]
     return "\n".join(lines) + "\n"
 
 
@@ -48,6 +49,8 @@ def build(
     raw_dir: Path = Path(".data/multihop/raw"),
     out_root: Path = Path(".data/multihop"),
 ) -> Path:
+    if not 0 <= public_share <= 1:
+        raise ValueError(f"public share must be between 0 and 1, got {public_share}")
     questions, passages = sources.load(dataset, raw_dir)
     # One tenant per build: a second size, seed or share in the same tenant would mix corpora and grants.
     tenant = f"mh-{dataset}-{size}-s{seed}-p{public_share:g}"
@@ -78,6 +81,7 @@ def build(
         wanted = {t for q, _ in usable for t in (*q.context_titles, *q.support_titles)}
         corpus = [p for p in passages if p.title in wanted]
     audiences = {p.id: acl.audience(p.id, seed, public_share) for p in corpus}
+    texts = {p.id: p.text for p in corpus}
 
     out = out_root / f"{dataset}-{size}"
     if out.exists():
@@ -96,11 +100,13 @@ def build(
             question=q.text,
             answers=q.answers,
             support_ids=support,
+            context_ids=[pid for t in dict.fromkeys(q.context_titles) for pid in by_title.get(t, [])],
+            texts=texts,
             audiences=audiences,
             user=acl.restricted_user(q.id, seed),
         )
     (out / "golden.jsonl").write_text("\n".join(json.dumps(c) for c in cases) + "\n", encoding="utf-8")
-    (out / "seed.sh").write_text(_seed_script(out, tenant), encoding="utf-8")
+    (out / "seed.sh").write_text(_seed_script(out, tenant, set(audiences.values())), encoding="utf-8")
     meta = {
         "dataset": dataset,
         "size": size,

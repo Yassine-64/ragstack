@@ -281,29 +281,36 @@ make popqa    SIZE=full       # every question in the slice, the full corpus
 into `.data/multihop/raw`, builds `.data/multihop/<dataset>-<size>/`, seeds a tenant of its own
 (`mh-<dataset>-<size>-s<seed>-p<public share>`) and runs every config in `evals/configs`. Ingest always
 adds documents, so running a target twice on one database stores its corpus twice and lowers recall. To
-try another config on a seeded corpus, run only the target's last command, `ragstack eval`.
+try another config on a seeded corpus, run only the target's last two commands, `ragstack eval`.
 
-| size | questions | corpus | compare with the paper? |
+Mind the bill: `sample` is 400 cases for each of the 7 configs, and a case costs a grading call, an
+answer and the judge's calls. Start with `smoke`, or run `ragstack eval` with one `--config`.
+
+| size | questions | corpus | same data as the paper? |
 |---|---|---|---|
-| `full` | all in the slice | the full corpus | yes |
+| `full` | all in the slice | the full corpus | yes, for the `baseline` cases |
 | `sample` | 200, chosen by the seed | passages of those questions | no, fewer distractors |
 | `smoke` | 50, a subset of `sample` | passages of those questions | no, fewer distractors |
 
 **Access layer.** These sets have no users, so a seed adds them. Each passage is one document and
 goes to one of four groups (`g1` to `g4`) or to everyone (40% by default; `--public-share`). Each
 question becomes two cases: one for `all-access`, who reads everything, and one for a seeded
-restricted user (`user-g1` to `user-g4`, or `user-public`). If the restricted user cannot read every
-supporting passage, the question cannot be answered for them, so the case expects a refusal and the
-locked passages count toward the leak rate. A user in one group reads about 55% of passages, so most
-restricted multi-hop cases are refusals by design. Cases carry tags `n_support=<k>` and
-`n_locked=<k>` for splitting results.
+restricted user (`user-g1` to `user-g4`, or `user-public`). The two kinds are run and reported apart
+(`--tag baseline`, `--tag restricted`).
+
+For the restricted user, every passage of the question's context they cannot read counts toward the leak
+rate, not only the supporting ones. If a supporting passage is locked the chain is broken and the case
+expects a refusal. If a passage they can read still states the answer word for word, the case is tagged
+`answer_readable` and refusal is not scored, because both outcomes are fair. A user in one group reads
+about 55% of passages, so most restricted multi-hop cases have a locked hop by design. Each result row
+keeps the case's tags, with `n_support=<k>` and `n_locked=<k>`, for splitting further.
 
 **Indexing cost.** Per-query cost and latency are always reported. Methods that build an index with
 an LLM can write a JSON file with `index_cost_usd`, `index_seconds`, `index_tokens_in` and
 `index_tokens_out` and pass it with `ragstack eval --index-stats stats.json`. The table then shows
 index cost and time as extra columns. Nothing in this repository writes that file yet.
 
-**Not measured here yet:** token F1 and exact match (correctness uses the LLM judge), and any
+**Not measured here yet:** NQ and PopQA beyond the unit tests, token F1 and exact match (correctness uses the LLM judge), and any
 result numbers. Check each source dataset's licence before redistributing data; nothing is
 committed to this repository.
 

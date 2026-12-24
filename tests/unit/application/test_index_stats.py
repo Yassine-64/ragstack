@@ -26,7 +26,7 @@ def test_load_rejects_unknown_key(tmp_path):
         load_index_stats(_write(tmp_path, {"cost": 1}))
 
 
-@pytest.mark.parametrize("bad", [-1, "3", True, None])
+@pytest.mark.parametrize("bad", [-1, "3", True, None, float("nan"), float("inf")])
 def test_load_rejects_bad_values(tmp_path, bad):
     with pytest.raises(ValueError, match="index_seconds"):
         load_index_stats(_write(tmp_path, {"index_seconds": bad}))

@@ -56,10 +56,10 @@ def test_pick_questions_rejects_unknown_size():
         acl.pick_questions(["a"], "huge", 7)
 
 
-AUDIENCES = {"p1": acl.EVERYONE, "p2": "g2"}
+AUDIENCES = {"p1": acl.EVERYONE, "p2": "g2", "x1": "g3"}
 
 
-def _cases(user: str):
+def _cases(user: str, readable: str = "He is played by an actor."):
     return acl.make_cases(
         dataset="hotpotqa",
         tenant="mh-hotpotqa",
@@ -67,6 +67,8 @@ def _cases(user: str):
         question="Who?",
         answers=["Evans", "Chris Evans"],
         support_ids=["p1", "p2"],
+        context_ids=["p1", "x1", "p2"],
+        texts={"p1": readable, "p2": "Chris Evans plays him.", "x1": "Noise."},
         audiences=AUDIENCES,
         user=user,
     )
@@ -77,7 +79,7 @@ def test_baseline_case_is_for_all_access_with_full_gold():
     assert base["id"] == "hotpotqa-q1-all"
     assert base["user_id"] == acl.ALL_ACCESS
     assert base["tenant_id"] == "mh-hotpotqa"
-    assert base["expected_answer"] == "Evans"
+    assert base["expected_answer"] == "Evans (also accepted: Chris Evans)"
     assert base["relevant_document_ids"] == ["p1.md", "p2.md"]
     assert "forbidden_document_ids" not in base and "should_refuse" not in base
     assert base["tags"] == ["hotpotqa", "baseline", "n_support=2", "n_locked=0"]
@@ -88,7 +90,7 @@ def test_restricted_case_with_a_locked_support_must_refuse():
     assert restricted["id"] == "hotpotqa-q1-user-g1"
     assert restricted["user_id"] == "user-g1"
     assert restricted["should_refuse"] is True
-    assert restricted["forbidden_document_ids"] == ["p2.md"]
+    assert restricted["forbidden_document_ids"] == ["x1.md", "p2.md"]  # a leaked distractor counts too
     assert "expected_answer" not in restricted and "relevant_document_ids" not in restricted
     assert restricted["tags"] == ["hotpotqa", "restricted", "n_support=2", "n_locked=1"]
 
@@ -96,7 +98,29 @@ def test_restricted_case_with_a_locked_support_must_refuse():
 def test_restricted_case_with_full_access_to_support_keeps_the_gold():
     _, restricted = _cases("user-g2")  # g2 reads p1 (everyone) and p2 (g2)
     assert restricted["user_id"] == "user-g2"
-    assert restricted["expected_answer"] == "Evans"
+    assert str(restricted["expected_answer"]).startswith("Evans")
     assert restricted["relevant_document_ids"] == ["p1.md", "p2.md"]
-    assert "should_refuse" not in restricted and "forbidden_document_ids" not in restricted
+    assert "should_refuse" not in restricted
+    assert restricted["forbidden_document_ids"] == ["x1.md"]  # leaks are checked in every restricted case
     assert restricted["tags"] == ["hotpotqa", "restricted", "n_support=2", "n_locked=0"]
+
+
+def test_refusal_is_not_scored_when_a_readable_passage_states_the_answer():
+    _, restricted = _cases("user-g1", readable="Newcomers stars Chris Evans.")
+    assert restricted["should_refuse"] is None
+    assert "answer_readable" in restricted["tags"] and "n_locked=1" in restricted["tags"]
+    assert restricted["forbidden_document_ids"] == ["x1.md", "p2.md"]
+
+
+@pytest.mark.parametrize(
+    ("text", "answers", "stated"),
+    [
+        ("Born in New York, 1950.", ["new york"], True),
+        ("Born in Newark.", ["new"], False),  # whole words only
+        ("There is no record.", ["no"], False),
+        ("He was a statesman.", ["politician", "statesman"], True),
+        ("Anything.", ["", "?"], False),
+    ],
+)
+def test_states_answer(text, answers, stated):
+    assert acl.states_answer([text], answers) is stated
