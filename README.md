@@ -278,8 +278,10 @@ make popqa    SIZE=full       # every question in the slice, the full corpus
 ```
 
 `make 2wiki`, `make nq` and `make musique` work the same way. Each target downloads the data once
-into `.data/multihop/raw`, builds `.data/multihop/<dataset>-<size>/`, seeds a tenant `mh-<dataset>`
-and runs every config in `evals/configs`.
+into `.data/multihop/raw`, builds `.data/multihop/<dataset>-<size>/`, seeds a tenant of its own
+(`mh-<dataset>-<size>-s<seed>-p<public share>`) and runs every config in `evals/configs`. Ingest always
+adds documents, so running a target twice on one database stores its corpus twice and lowers recall. To
+try another config on a seeded corpus, run only the target's last command, `ragstack eval`.
 
 | size | questions | corpus | compare with the paper? |
 |---|---|---|---|

@@ -1,7 +1,9 @@
 """Download and parse the HippoRAG 2 slices of five QA datasets (standard library only).
 
-Each dataset is two JSON files: the questions, and a corpus of `{title, text}` passages. A
-question names its supporting passages by title, so supporting passage ids are found by title.
+Each dataset is two JSON files: the questions, and a corpus of `{title, text}` passages. MuSiQue, NQ
+and PopQA questions carry the text of their supporting passages, and those are found by title and text,
+as HippoRAG 2 does: several MuSiQue passages share one title. HotpotQA and 2Wiki name them by title only,
+and there titles are unique.
 """
 
 from __future__ import annotations
@@ -9,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,7 @@ class Question:
     answers: list[str]
     support_titles: list[str]
     context_titles: list[str]
+    support_passages: list[tuple[str, str]] = field(default_factory=list)  # (title, text), when known
 
 
 def _context_titles(rec: dict[str, Any]) -> list[str]:
@@ -57,6 +60,18 @@ def _support_titles(rec: dict[str, Any]) -> list[str]:
         if key in rec:
             return list(dict.fromkeys(p["title"] for p in rec[key] if p.get("is_supporting")))
     raise ValueError(f"cannot find supporting passages; record fields: {sorted(rec)}")
+
+
+def _support_passages(rec: dict[str, Any]) -> list[tuple[str, str]]:
+    for key in ("paragraphs", "contexts"):
+        if key in rec:
+            found = [
+                (p["title"], p.get("text", p.get("paragraph_text")))
+                for p in rec[key]
+                if p.get("is_supporting")
+            ]
+            return [] if any(text is None for _, text in found) else list(dict.fromkeys(found))
+    return []
 
 
 def _answers(rec: dict[str, Any]) -> list[str]:
@@ -86,6 +101,7 @@ def parse_questions(records: list[dict[str, Any]]) -> list[Question]:
                 answers=_answers(rec),
                 support_titles=_support_titles(rec),
                 context_titles=_context_titles(rec),
+                support_passages=_support_passages(rec),
             )
         )
     return out

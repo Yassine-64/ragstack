@@ -65,6 +65,13 @@ def test_musique_record_adds_aliases_and_skips_unanswerable():
     qs = sources.parse_questions([MUSIQUE, unanswerable])
     assert [q.id for q in qs] == ["2hop__1_2"]
     assert qs[0].answers == ["Paris", "Paree"] and qs[0].support_titles == ["A"]
+    assert qs[0].support_passages == [("A", "t")]
+
+
+def test_support_passages_carry_the_text_when_the_record_has_it():
+    popqa, hotpot = sources.parse_questions([POPQA, HOTPOT])
+    assert popqa.support_passages == [("X", "t"), ("Politician", "u")]
+    assert hotpot.support_passages == []  # sentences only, matched by title
 
 
 def test_ids_are_filename_safe():

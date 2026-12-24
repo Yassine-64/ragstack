@@ -53,7 +53,7 @@ def test_golden_cases(built):
     assert len({c["id"] for c in cases}) == len(cases) == 10
     where = _audience_of_file(built)
     for c in cases:
-        assert c["tenant_id"] == "mh-hotpotqa"
+        assert c["tenant_id"] == "mh-hotpotqa-smoke-s3-p0.4"
         if "baseline" in c["tags"]:
             assert c["user_id"] == acl.ALL_ACCESS and "forbidden_document_ids" not in c
         elif c.get("should_refuse"):
@@ -64,7 +64,7 @@ def test_golden_cases(built):
 
 def test_seed_script(built):
     seed = (built / "seed.sh").read_text()
-    assert "T=mh-hotpotqa" in seed
+    assert "T=mh-hotpotqa-smoke-s3-p0.4\n" in seed
     assert 'user all-access --tenant "$T" --group g1 --group g2 --group g3 --group g4' in seed
     assert 'user user-public --tenant "$T"' in seed
     assert "--everyone" in seed and "--group g1" in seed
@@ -82,6 +82,34 @@ def test_same_seed_same_output_and_rebuild_is_clean(tmp_path, monkeypatch):
     b = prepare.build("hotpotqa", "smoke", **args)
     assert (b / "golden.jsonl").read_text() == first
     assert not stale.exists()
+
+
+def test_support_is_matched_by_text_when_titles_repeat(tmp_path, monkeypatch):
+    """MuSiQue has several passages per title; only the one the question names is gold or locked."""
+
+    def load(dataset, raw_dir):
+        passages = [sources.Passage(f"m-{i}", "Paris", f"text {i}") for i in range(3)]
+        question = sources.Question("q", "?", ["a"], ["Paris"], ["Paris"], [("Paris", "text 1")])
+        gone = sources.Question("gone", "?", ["a"], ["Paris"], ["Paris"], [("Paris", "not in the corpus")])
+        return [question, gone], passages
+
+    monkeypatch.setattr(sources, "load", load)
+    out = prepare.build("musique", "full", raw_dir=tmp_path / "raw", out_root=tmp_path)
+    cases = [json.loads(line) for line in (out / "golden.jsonl").read_text().splitlines()]
+    assert cases[0]["relevant_document_ids"] == ["m-1.md"]
+    assert set(cases[1].get("forbidden_document_ids", [])) <= {"m-1.md"}
+    assert json.loads((out / "meta.json").read_text())["questions_dropped"] == 1
+
+
+def test_every_build_gets_its_own_tenant(tmp_path, monkeypatch):
+    monkeypatch.setattr(sources, "load", fake_load)
+    tenants = set()
+    for size, seed, share in [("smoke", 3, 0.4), ("sample", 3, 0.4), ("smoke", 4, 0.4), ("smoke", 3, 0.8)]:
+        out = prepare.build(
+            "hotpotqa", size, seed=seed, public_share=share, raw_dir=tmp_path / "raw", out_root=tmp_path
+        )
+        tenants.add(json.loads((out / "golden.jsonl").read_text().splitlines()[0])["tenant_id"])
+    assert len(tenants) == 4
 
 
 def test_cli_rejects_unknown_dataset():

@@ -49,10 +49,13 @@ def build(
     out_root: Path = Path(".data/multihop"),
 ) -> Path:
     questions, passages = sources.load(dataset, raw_dir)
-    tenant = f"mh-{dataset}"
+    # One tenant per build: a second size, seed or share in the same tenant would mix corpora and grants.
+    tenant = f"mh-{dataset}-{size}-s{seed}-p{public_share:g}"
     by_title: dict[str, list[str]] = defaultdict(list)
+    by_passage: dict[tuple[str, str], list[str]] = defaultdict(list)
     for p in passages:
         by_title[p.title].append(p.id)
+        by_passage[p.title, p.text].append(p.id)
 
     keep = set(acl.pick_questions([q.id for q in questions], size, seed))
     usable = []
@@ -60,10 +63,14 @@ def build(
     for q in questions:
         if q.id not in keep:
             continue
-        if not q.support_titles or any(t not in by_title for t in q.support_titles):
+        if q.support_passages:
+            found = [by_passage.get(p, []) for p in q.support_passages]
+        else:
+            found = [by_title.get(t, []) for t in q.support_titles]
+        if not found or not all(found):
             dropped += 1  # a supporting passage is missing from the corpus: cannot be scored
             continue
-        usable.append((q, [pid for t in q.support_titles for pid in by_title[t]]))
+        usable.append((q, [pid for ids in found for pid in ids]))
 
     if size == "full":
         corpus = passages
