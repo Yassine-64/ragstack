@@ -165,6 +165,13 @@ ragstack ask "..." --user alice --config evals/configs/graph/hipporag2.yaml
 Extraction costs two LLM calls per chunk, and each search one more. `graph build` only does chunks that have
 no graph, so running it again finishes a stopped run and retries the chunks that failed.
 
+## The retrieval lab
+
+`make web && uv run ragstack viz` opens a local page that shows, for any user, the documents and the graph they
+can see, and runs a question step by step: candidates, facts, ranking, answer, and a check that nothing the user
+may not read was touched. It has no login and shows every document to whoever opens it, so it answers this
+machine only and refuses other websites. Guide, with a 23-page sample: [docs/hipporag2-sample.md](docs/hipporag2-sample.md).
+
 ## Upgrading an existing database
 
 Migrations run on startup and with `ragstack migrate`. Two of them change how vectors are stored

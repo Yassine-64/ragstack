@@ -9,7 +9,9 @@ from ragstack.application.evaluation.index_stats import (
     load_index_stats,
     merge_index_stats,
 )
+from ragstack.application.metering import MeteredLLM
 from ragstack.domain.models import EvalRun
+from ragstack.infrastructure.llm.scripted import ScriptedLLM
 
 
 def _write(tmp_path, data):
@@ -47,8 +49,10 @@ def test_merge_adds_stats_and_ignores_none():
 
 def test_runs_that_built_one_index_add_up(tmp_path):
     path = tmp_path / "new" / "stats.json"
-    add_index_stats(path, 1_000_000, 100_000, 60.0)
-    add_index_stats(path, 1_000_000, 0, 30.5)
+    for tokens_out, cost, seconds in ((100_000, 4.5, 60.0), (0, 3.0, 30.5)):
+        llm = MeteredLLM(ScriptedLLM())
+        llm.tokens_in, llm.tokens_out, llm.cost_usd = 1_000_000, tokens_out, cost
+        add_index_stats(path, llm, seconds)
     assert load_index_stats(path) == {
         "index_cost_usd": 7.5,
         "index_seconds": 90.5,

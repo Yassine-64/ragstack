@@ -12,9 +12,11 @@ import asyncio
 import json
 from collections import Counter
 from dataclasses import replace
+from typing import Any
 
 from ragstack.application.config import GraphConfig
 from ragstack.application.ingestion.openie import json_object
+from ragstack.application.observer import Observer
 from ragstack.domain.models import Principal, Trace
 from ragstack.domain.ports import LLM, ChatMessage, FactHit, GraphStore, SearchHit, SearchIndex, SubGraph
 from ragstack.domain.services.graph import normalize_phrase, passage_seeds, phrase_seeds
@@ -29,6 +31,19 @@ _FILTER_SYSTEM = (
     'If no facts are relevant, return {{"fact": []}}. '
     "You must only use facts from the candidate list and not generate new facts."
 )
+
+
+def _fact(h: FactHit) -> dict[str, Any]:
+    t = h.triple
+    return {
+        "s": t.subject,
+        "p": t.predicate,
+        "o": t.object,
+        "score": h.score,
+        "chunk": h.chunk_id,
+        "s_id": h.subject_id,
+        "o_id": h.object_id,
+    }
 
 
 def _key(s: str, p: str, o: str) -> tuple[str, str, str]:
@@ -67,8 +82,16 @@ class FactFilter:
 
 
 class GraphSearchIndex:
-    def __init__(self, base: SearchIndex, store: GraphStore, llm: LLM, config: GraphConfig) -> None:
+    def __init__(
+        self,
+        base: SearchIndex,
+        store: GraphStore,
+        llm: LLM,
+        config: GraphConfig,
+        observer: Observer | None = None,
+    ) -> None:
         self.base = base
+        self.observer = observer
         self.store = store
         self.filter = FactFilter(llm, config)
         self.config = config
@@ -85,17 +108,33 @@ class GraphSearchIndex:
         base = await self.base.search(principal, query_text, query_vector, dense_k, sparse_k)
         if query_vector is None or dense_k == 0:
             return base
+        dense = {h.chunk.id: h.dense_score for h in base if h.dense_score is not None}
+        self._emit("dense", hits=[{"chunk": c, "score": s} for c, s in dense.items()])
         facts = await self.store.top_facts(principal, query_vector, self.config.linking_top_k)
+        self._emit("facts", candidates=[_fact(h) for h in facts])
         kept, tokens_in, tokens_out = await self.filter.keep(query_text, facts)
         if trace is not None:
             trace.input_tokens += tokens_in
             trace.output_tokens += tokens_out
+        self._emit("filter", kept=[_fact(h) for h in kept], tokens_in=tokens_in, tokens_out=tokens_out)
         if not kept:
+            self._emit("fallback", reason="no fact survived the filter; returning dense results")
             return base
 
         sub = await self.store.subgraph(principal)
-        dense = {h.chunk.id: h.dense_score for h in base if h.dense_score is not None}
-        scores = await asyncio.to_thread(self._walk, sub, kept, dense)  # numpy work, off the event loop
+        edges = len(sub.fact_edges) + len(sub.synonym_edges) + len(sub.mentions)
+        self._emit(
+            "subgraph",
+            chunks=sorted({c for c, _ in sub.mentions}),
+            phrases=sorted({p for _, p in sub.mentions}),
+            edges=edges,
+        )
+        reset = self._seeds(sub, kept, dense)
+        self._emit("seeds", weights=reset)
+        # numpy work, off the event loop
+        scores = await asyncio.to_thread(rank_nodes, sub, reset, self.config.damping)
+        top = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)[:60]
+        self._emit("ppr", scores=dict(top), nodes=len(scores), edges=edges)
         chunk_ids = {c for c, _ in sub.mentions} | dense.keys()
         ranked = sorted(  # ties by id, so equal scores always come out in the same order
             (c for c in chunk_ids if c in scores), key=lambda c: (-round(scores[c], 12), c)
@@ -112,12 +151,29 @@ class GraphSearchIndex:
             replace(known[c], dense_rank=i, dense_score=scores.get(c, 0.0)) for i, c in enumerate(found, 1)
         ]
         rest = [h for h in base if h.sparse_rank is not None and h.chunk.id not in set(found)]
+        self._emit(
+            "result",
+            chunks=[
+                {
+                    "chunk": h.chunk.id,
+                    "rank": h.dense_rank,
+                    "score": h.dense_score,
+                    "source": h.source_name,
+                    "text": h.chunk.text[:200],
+                }
+                for h in hits
+            ],
+        )
         return hits + [replace(h, dense_rank=None, dense_score=None) for h in rest]
 
-    def _walk(self, sub: SubGraph, kept: list[FactHit], dense: dict[str, float]) -> dict[str, float]:
+    def _emit(self, step: str, **payload: Any) -> None:
+        if self.observer is not None:
+            self.observer(step, payload)
+
+    def _seeds(self, sub: SubGraph, kept: list[FactHit], dense: dict[str, float]) -> dict[str, float]:
         chunks_per_phrase = Counter(p for _, p in sub.mentions)
         reset = phrase_seeds(
             [(h.subject_id, h.object_id, h.score) for h in kept], chunks_per_phrase, self.config.linking_top_k
         )
         reset.update(passage_seeds(dense, self.config.passage_weight))
-        return rank_nodes(sub, reset, self.config.damping)
+        return reset

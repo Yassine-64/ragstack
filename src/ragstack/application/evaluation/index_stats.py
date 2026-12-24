@@ -11,7 +11,7 @@ import json
 import math
 from pathlib import Path
 
-from ragstack.application.metering import cost_usd
+from ragstack.application.metering import MeteredLLM
 
 INDEX_KEYS = ("index_cost_usd", "index_seconds", "index_tokens_in", "index_tokens_out")
 
@@ -35,9 +35,9 @@ def merge_index_stats(metrics: dict[str, float], stats: dict[str, float] | None)
         metrics.update(stats)
 
 
-def add_index_stats(path: Path, tokens_in: int, tokens_out: int, seconds: float) -> None:
+def add_index_stats(path: Path, llm: MeteredLLM, seconds: float) -> None:
     """Adds one indexing run to the file, so a corpus indexed in several runs reports their sum."""
-    spent = (cost_usd(tokens_in, tokens_out), seconds, float(tokens_in), float(tokens_out))
+    spent = (llm.cost_usd, seconds, float(llm.tokens_in), float(llm.tokens_out))
     before = load_index_stats(path) if path.exists() else {}
     total = {key: before.get(key, 0.0) + value for key, value in zip(INDEX_KEYS, spent, strict=True)}
     path.parent.mkdir(parents=True, exist_ok=True)

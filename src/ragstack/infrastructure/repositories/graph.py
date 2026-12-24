@@ -42,6 +42,16 @@ LIMIT %(k)s
 """
 )
 
+_ALL_FACTS = (
+    "WITH "
+    + VISIBLE_CTE
+    + """
+SELECT f.chunk_id, f.subject_id, f.object_id, f.subject, f.predicate, f.object
+FROM graph_facts f JOIN chunks c ON c.id = f.chunk_id JOIN visible v ON v.id = c.document_id
+ORDER BY f.id
+"""
+)
+
 _SUBGRAPH = (
     "WITH "
     + VISIBLE_CTE
@@ -258,6 +268,22 @@ class PostgresGraph:
                 score=float(r["score"]),
             )
             for r in list(distinct.values())[:k]
+        ]
+
+    async def visible_facts(self, principal: Principal) -> list[FactHit]:
+        """Every fact the principal may read, with score 0. For showing a graph, not for search."""
+        async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
+            await cur.execute(_ALL_FACTS, _acl(principal))
+            rows = await cur.fetchall()
+        return [
+            FactHit(
+                chunk_id=r["chunk_id"],
+                triple=Triple(r["subject"], r["predicate"], r["object"]),
+                subject_id=r["subject_id"],
+                object_id=r["object_id"],
+                score=0.0,
+            )
+            for r in rows
         ]
 
     async def subgraph(self, principal: Principal) -> SubGraph:
