@@ -49,7 +49,8 @@ async def test_few_shot_turns_become_a_transcript():
     msgs = [ChatMessage("user", "q1"), ChatMessage("assistant", "a1"), ChatMessage("user", "q2")]
     await ClaudeCodeLLM(runner=run).complete(msgs)
     assert calls[0][1] == "User: q1\n\nAssistant: a1\n\nUser: q2\n\nAssistant:"
-    assert "--system-prompt" not in calls[0][0]
+    argv = calls[0][0]
+    assert "instructions" in argv[argv.index("--system-prompt") + 1]  # never the coding agent's own prompt
 
 
 async def test_failures_raise_instead_of_returning_empty_text():
