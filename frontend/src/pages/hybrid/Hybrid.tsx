@@ -115,6 +115,8 @@ export function HybridPage() {
   ];
   const hovered = hover && map?.nodes.find((n) => n.id === hover.id);
   const happy = !!state?.chunks;
+  const gate = state && state.docs.some((d) => !d.indexed) && (
+    <IndexGate state={state} onDone={async () => { setMaps({}); mapsRef.current = {}; await refresh(user); }} />);
 
   return (
     <div className="page">
@@ -132,7 +134,7 @@ export function HybridPage() {
                 {map ? `${map.method === 'umap' ? 'UMAP' : 'PCA (install umap-learn for UMAP)'} map of ${map.nodes.length} documents${map.hidden ? ` · ${map.hidden} hidden from ${user}` : ''}` : 'Building the map...'}
               </StageNote>
             </>}
-            {state && !happy && <IndexGate state={state} onDone={async () => { setMaps({}); mapsRef.current = {}; await refresh(user); toast('Indexed'); }} />}
+            {happy && gate ? <Float at="br">{gate}</Float> : gate}
             {hovered && hover && (
               <HoverCard x={hover.x} y={hover.y}>
                 <h5>{hovered.label}</h5>

@@ -1,4 +1,5 @@
-/** One icon set for the whole app: Lucide outlines (open licence), 24 grid, drawn at SF Symbols "regular" weight.
+/*! Icon paths from Lucide (https://lucide.dev), ISC and MIT. The full notice is in icons.LICENSE, next to this file. */
+/** One icon set for the whole app: Lucide outlines, 24 grid, drawn at SF Symbols "regular" weight.
  * SF Symbols themselves may not be used off Apple platforms. Paths are static strings from the icon set. */
 const PATHS: Record<string, string> = {
   'panel-left': '<rect width="18" height="18" x="3" y="3" rx="3"/><path d="M9 3v18"/>',

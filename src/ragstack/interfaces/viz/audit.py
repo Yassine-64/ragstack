@@ -1,11 +1,34 @@
 """Leak audit. Replays what a query touched, step by step, against the set of chunks and phrases the user may
-NOT see (computed by an inverse ACL query, a different code path from the retrieval SQL). Pure: no I/O."""
+NOT see (computed by its own ACL query, a different code path from the retrieval SQL). Pure: no I/O."""
 
 from __future__ import annotations
 
 from typing import Any
 
 Event = tuple[str, dict[str, Any]]
+
+
+def touched(events: list[Event]) -> list[str]:
+    """Every chunk and phrase id a run carried, so that each can be looked up, whatever tenant it is of."""
+    ids: set[str] = set()
+    for _, p in events:
+        ids |= {h["chunk"] for key in ("hits", "candidates", "kept", "chunks") for h in _rows(p.get(key))}
+        ids |= {
+            x for key in ("candidates", "kept") for h in _rows(p.get(key)) for x in (h["s_id"], h["o_id"])
+        }
+        ids |= {
+            i
+            for key in ("chunks", "phrases", "ids", "evidence")
+            for i in p.get(key, [])
+            if isinstance(i, str)
+        }
+        ids |= {*p.get("weights", {}), *p.get("scores", {})}
+        ids |= {c["chunk_id"] for c in p.get("citations", [])}
+    return sorted(ids)
+
+
+def _rows(value: Any) -> list[dict[str, Any]]:
+    return [r for r in value or [] if isinstance(r, dict)]
 
 
 def _items(ids: list[str], forbidden: dict[str, str]) -> list[str]:
@@ -56,6 +79,12 @@ def audit(
         "Returned documents",
         "the ranked result",
         _items([c["chunk"] for c in by.get("result", {}).get("chunks", [])], forbidden_chunks),
+    )
+    walked = list(by.get("ppr", {}).get("scores", {}))
+    add(
+        "PageRank mass",
+        "nodes the walk gave weight to",
+        _items(walked, forbidden_chunks) + _items(walked, forbidden_phrases),
     )
     ans = by.get("answer", {})
     shown = list(ans.get("evidence", [])) + [c["chunk_id"] for c in ans.get("citations", [])]

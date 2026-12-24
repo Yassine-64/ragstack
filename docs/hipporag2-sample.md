@@ -3,7 +3,7 @@
 The sample is 23 real passages from MuSiQue, with the seeded ACL layer of `make musique`. Five multi-hop
 questions need two or three passages each, and one hop of most questions sits in a group the asking user is not in.
 The passages come from [MuSiQue](https://github.com/StonyBrookNLP/musique) (CC BY 4.0), which takes them from
-Wikipedia. Indexing costs two model calls per passage (about 3 minutes with Claude Code).
+Wikipedia (CC BY-SA). Indexing costs two model calls per passage (about 3 minutes with Claude Code).
 
 | group | passages | readable by |
 |---|---|---|
@@ -22,6 +22,7 @@ and run `evals/graph-sample/build.py` (it needs `make musique SIZE=smoke` once f
 ```bash
 uv sync --all-extras
 make db
+make web        # builds the lab page; needs Node 20 or newer
 ```
 
 `make db` starts Postgres on port 5433 (user, password and database all `ragstack`, the repo default). Put this
@@ -50,10 +51,10 @@ uv run ragstack viz
 
 Open <http://127.0.0.1:8090>. Everything below is a button.
 
-- **Index sample** runs OpenIE on each passage and shows the entities, the triples and the timings per passage.
+- **Index** (in the Corpus panel) runs OpenIE on each passage and shows the entities, the triples and the timings per passage.
   The graph grows as passages arrive. **Reset** empties the project. The lab lists every tenant in the
-  database, but only removes data from projects made in it.
-- **Ask as** picks the user. **Ask** runs the question. **Ask as everyone** runs it once per user.
+  database, but only removes documents that were added in it.
+- **Ask as** picks the user. **Ask** runs the question. The button next to it asks once as each user.
 - The graph is the chosen user's visible graph. Hover a node or a link for a card with its facts, passages
   and PageRank mass. Tick "show what this user cannot see" to draw the hidden part dashed.
 - The step bar shows the time of each step. Click a step to light up the graph as it was then. **Replay** plays them in order.
@@ -61,18 +62,20 @@ Open <http://127.0.0.1:8090>. Everything below is a button.
 
 ## 3. Read the leak audit
 
-After each question, an inverse ACL query lists every passage and phrase the user may not see. The audit checks
+After each question, an ACL query of its own lists every passage and phrase the user may not see. The audit checks
 the output of each step (dense hits, candidate facts, filter, subgraph, seeds, result, answer evidence and
-citations) against that list. It says `0 leaks`, or names what leaked. It also shows what an unrestricted
+citations) against that list, and would also notice a passage of another tenant. It says `0 leaks`, or names what leaked. It also shows what an unrestricted
 reader would have received, and marks the passages the ACL withheld.
 
 ## 4. From the command line
 
+In a tenant of its own, because the lab does not reset a project that holds documents from elsewhere.
+
 ```bash
-uv run ragstack user user-g1 --tenant graph-sample --group g1
-uv run ragstack ingest evals/graph-sample/corpus/everyone/*.md --tenant graph-sample --everyone
-uv run ragstack ingest evals/graph-sample/corpus/g1/*.md --tenant graph-sample --group g1
-uv run ragstack ask "What county is Erik Hort's birthplace a part of?" --tenant graph-sample --user user-g1
+uv run ragstack user user-g1 --tenant graph-cli --group g1
+uv run ragstack ingest evals/graph-sample/corpus/everyone/*.md --tenant graph-cli --everyone
+uv run ragstack ingest evals/graph-sample/corpus/g1/*.md --tenant graph-cli --group g1
+uv run ragstack ask "What county is Erik Hort's birthplace a part of?" --tenant graph-cli --user user-g1
 ```
 
 ## What to expect, honestly

@@ -47,6 +47,7 @@ class Projects:
         self._state_file = bundled / ".viz-projects.json"
         self._samples: dict[str, Sample] = {}
         self._meta: dict[str, dict[str, str]] = {}  # tenant -> title, method, source, folder
+        self._unbuilt: dict[str, dict[str, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}  # one writing job per tenant
         self._maps: dict[str, tuple[frozenset[str], Placed]] = {}
         self._bundled = load_sample(bundled)
@@ -79,10 +80,10 @@ class Projects:
                     meta.get("dataset", ""),
                 )
             except (ValueError, OSError, KeyError):
-                continue  # a folder that moved or a malformed entry is skipped, not fatal
+                self._unbuilt[tenant] = meta  # a folder that is away for now: kept, for when it is back
 
     def _save(self) -> None:
-        keep = {t: m for t, m in self._meta.items() if t not in self.examples}
+        keep = self._unbuilt | {t: m for t, m in self._meta.items() if t not in self.examples}
         self._state_file.write_text(json.dumps(keep, indent=2))
 
     # ---- reading a project -----------------------------------------------------------------------
@@ -136,7 +137,7 @@ class Projects:
                 docs = [
                     SampleDoc(path=f, name=f.name, text=f.read_text(errors="ignore")[:4000], everyone=True)
                     for f in sorted(path.iterdir())
-                    if f.is_file() and f.suffix.lower() in suffixes
+                    if f.is_file() and f.suffix.lower() in suffixes and f.resolve().parent == path
                 ]
                 if not docs:
                     raise ValueError("no .md or .txt files in that folder")
@@ -166,18 +167,20 @@ class Projects:
         self._save()
         return tenant
 
-    def _own(self, project: str) -> None:
-        """The lab lists every tenant in the database, but removes data only from those it made itself."""
-        if project not in self._meta:
-            raise PermissionError(
-                f"{project} was not created in the lab, so the lab does not delete its data"
-            )
+    async def _clearable(self, project: str) -> Lab:
+        """The lab lists every tenant in the database, but removes only what it stored itself."""
+        lab = await self.lab(project)
+        if project not in self._meta and (await lab.state())["documents"] == 0:
+            raise PermissionError(f"{project} was not created in the lab")
+        return lab
 
     async def reset(self, project: str) -> dict[str, Any]:
         """Empty a project, so that it can be indexed again."""
-        self._own(project)
-        self._forget_maps(project)
-        return await (await self.lab(project)).reset()
+        lab = await self._clearable(project)
+        async with lab.lock:
+            await lab.clear()
+            self._forget_maps(project)
+            return await lab.state()
 
     def _forget_maps(self, project: str) -> None:
         for key in [k for k in self._maps if k.startswith(f"{project}/")]:
@@ -187,11 +190,13 @@ class Projects:
         """Remove a project and everything indexed for it. The two examples stay."""
         if project in self.examples:
             raise PermissionError("the examples cannot be deleted")
-        await self.reset(project)
-        self._samples.pop(project, None)
-        self._meta.pop(project, None)
-        self._locks.pop(project, None)
-        self._save()
+        lab = await self._clearable(project)
+        async with lab.lock:
+            await lab.clear()
+            for known in (self._samples, self._meta, self._unbuilt):
+                known.pop(project, None)
+            self._forget_maps(project)
+            self._save()
 
     async def readers(self, project: str, name: str) -> dict[str, Any]:
         """Who may read one document: the access rule applied to every user of the project."""
@@ -206,12 +211,14 @@ class Projects:
         """The delete use case: the document is tombstoned and drops out of every search."""
         if project in self.examples:
             raise PermissionError("documents of the examples are fixed")
-        self._own(project)
         lab = await self.lab(project)
         rows = await lab.rows(
-            "SELECT id FROM documents WHERE tenant_id = %(t)s AND source_name = %(n)s AND deleted_at IS NULL",
+            "SELECT id, metadata ? 'lab' AS ours FROM documents "
+            "WHERE tenant_id = %(t)s AND source_name = %(n)s AND deleted_at IS NULL",
             {"t": lab.sample.tenant, "n": name},
         )
+        if not all(r["ours"] for r in rows):
+            raise PermissionError(f"{name} was not added in the lab, so it is left alone")
         done = False
         for r in rows:
             done = await self.c.documents.soft_delete(lab.sample.tenant, r["id"]) or done
@@ -226,7 +233,9 @@ class Projects:
             st = await lab.state()
             meta = self._meta.get(t, {})
             method = meta.get("method") or ("graph" if st["facts"] > 0 else "hybrid")
-            ready = st["facts"] > 0 if method == "graph" else st["chunks"] > 0
+            indexed = sum(1 for d in st["docs"] if d["indexed"])
+            whole = indexed == len(lab.sample.docs)
+            ready = st["facts"] > 0 if method == "graph" else st["chunks"] > 0 and whole
             out.append(
                 {
                     "id": t,
@@ -234,7 +243,7 @@ class Projects:
                     "method": method,
                     "source": meta.get("source", "database"),
                     "documents": len(lab.sample.docs),
-                    "indexed": sum(1 for d in st["docs"] if d["indexed"]),
+                    "indexed": indexed,
                     "chunks": st["chunks"],
                     "facts": st["facts"],
                     "users": st["users"],

@@ -10,13 +10,13 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from ragstack.domain.models import RetrievedChunk
-from ragstack.domain.ports import SearchHit
+from ragstack.domain.ports import Reranker, SearchHit
 from ragstack.domain.services import reciprocal_rank_fusion
 from ragstack.infrastructure.repositories.search import VISIBLE_CTE
 
 from . import projection
 from .audit import Event, audit_hybrid
-from .lab import QA_K, Emit, Lab, Meter, _evidence, grade_and_answer
+from .lab import QA_K, Emit, Hidden, Lab, Meter, _evidence, grade_and_answer
 
 _POINTS = (
     "WITH "
@@ -139,20 +139,10 @@ class HybridLab:
             hits = await c.hybrid.search(principal, question, vector, K, K)
             observe("dense", {"hits": self._rows(hits, "dense_rank", "dense_score", K)})
             observe("sparse", {"hits": self._rows(hits, "sparse_rank", "sparse_score", K)})
-            fused = sorted(
-                reciprocal_rank_fusion([("q", hits)], k=cfg.rrf_k), key=lambda r: -(r.scores.rrf or 0.0)
-            )
+            fused = self._fuse(hits)
             observe("fuse", {"k": cfg.rrf_k, "chunks": self._fused(fused[:20])})
-
-            reranker = c.reranker if cfg.rerank else None
-            if reranker is not None and fused:
-                head = fused[: cfg.rerank_top_n]
-                scores = await reranker.score(question, [rc.chunk.indexed_text for rc in head])
-                for rc, s in zip(head, scores, strict=True):
-                    rc.scores.rerank = s
-                head.sort(key=lambda rc: rc.scores.rerank or 0.0, reverse=True)
-                fused = head
-            observe("rerank", {"enabled": reranker is not None, "chunks": self._fused(fused[:10])})
+            fused = await self._rerank(question, fused)
+            observe("rerank", {"enabled": self._reranker is not None, "chunks": self._fused(fused[:10])})
 
             top = fused[:QA_K]
             observe("result", {"chunks": self._fused(top)})
@@ -161,14 +151,14 @@ class HybridLab:
                 evidence.sort(key=lambda e: [r.chunk.id for r in top].index(e.chunk.id))
                 await grade_and_answer(c, meter, question, evidence, observe)
 
-            forbidden, _ = await self.lab.hidden_from(principal)
-            checks = audit_hybrid(events, forbidden)
+            hidden = await self.lab.hidden_from(principal, events)
+            checks = audit_hybrid(events, hidden.chunks)
             emit(
                 "audit",
                 {
                     "checks": checks,
                     "leaks": sum(x["count"] for x in checks),
-                    "hidden_documents": len(forbidden),
+                    "hidden_documents": hidden.documents,
                 },
             )
             run_ms = events[-1][1]["t_ms"] if events else 0
@@ -181,30 +171,37 @@ class HybridLab:
                 },
             )
             if compare:
-                await self._compare(emit, user, question, vector, top)
+                await self._compare(emit, question, vector, hidden)
 
         return self.lab._stream(work)
 
-    async def _compare(
-        self, emit: Emit, user: str, question: str, vector: list[float], mine: list[RetrievedChunk]
-    ) -> None:
+    def _fuse(self, hits: list[SearchHit]) -> list[RetrievedChunk]:
+        fused = reciprocal_rank_fusion([("q", hits)], k=self.c.config.search.rrf_k)
+        return sorted(fused, key=lambda r: -(r.scores.rrf or 0.0))
+
+    @property
+    def _reranker(self) -> Reranker | None:
+        return self.c.reranker if self.c.config.search.rerank else None
+
+    async def _rerank(self, question: str, fused: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        if self._reranker is None or not fused:
+            return fused
+        head = fused[: self.c.config.search.rerank_top_n]
+        scores = await self._reranker.score(question, [rc.chunk.indexed_text for rc in head])
+        for rc, s in zip(head, scores, strict=True):
+            rc.scores.rerank = s
+        return sorted(head, key=lambda rc: rc.scores.rerank or 0.0, reverse=True)
+
+    async def _compare(self, emit: Emit, question: str, vector: list[float], hidden: Hidden) -> None:
         """The same question as an unrestricted reader: which of its top documents did the ACL withhold?"""
-        c, cfg = self.c, self.c.config.search
-        oracle = await self.lab.oracle()
-        principal = await c.access.resolve(self.lab.sample.tenant, user)
-        if set(oracle.group_ids) <= set(principal.group_ids):
+        if not hidden.documents:
             emit("compare", {"same_as_all": True, "withheld": [], "oracle": []})
             return
-        hits = await c.hybrid.search(oracle, question, vector, K, K)
-        full = sorted(
-            reciprocal_rank_fusion([("q", hits)], k=cfg.rrf_k), key=lambda r: -(r.scores.rrf or 0.0)
-        )
+        reader, chunks, _ = await self.lab.unrestricted()
+        full = await self._rerank(question, self._fuse(await chunks.search(reader, question, vector, K, K)))
         rows = [
             {"chunk": r.chunk.id, "source": r.source_name, "rank": i, "text": r.chunk.text[:200]}
             for i, r in enumerate(full[:QA_K], 1)
         ]
-        have = {r.chunk.id for r in mine}
-        emit(
-            "compare",
-            {"same_as_all": False, "oracle": rows, "withheld": [r for r in rows if r["chunk"] not in have]},
-        )
+        withheld = [r for r in rows if r["chunk"] in hidden.chunks]
+        emit("compare", {"same_as_all": False, "oracle": rows, "withheld": withheld})

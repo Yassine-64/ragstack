@@ -60,7 +60,7 @@ export function Answer({ run, T, locate }: { run: GRun; T: (n: string) => string
 export function Audit({ run, T, locate }: { run: GRun; T: (n: string) => string; locate: Loc }) {
   const a = run.audit; if (!a) return <Pending>Checking...</Pending>;
   return <AuditView leaks={a.leaks} checks={a.checks} onLeak={(x) => locate([], [T(x)])}
-    summary={<>{run.user} may not read {a.hidden_passages} documents and {a.hidden_phrases} entities. Each step's output is checked against that forbidden set, which comes from an inverse ACL query, a different SQL path from the retrieval filter.</>} />;
+    summary={<>{run.user} may not read {a.hidden_documents} documents and {a.hidden_phrases} entities. Each step's output is checked against that forbidden set, which comes from an ACL query of its own, not from the retrieval SQL.</>} />;
 }
 
 export function Metrics({ run, history, indexRun }: { run?: GRun; history: GRun[]; indexRun: Ev | null }) {

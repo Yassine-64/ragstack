@@ -7,24 +7,28 @@ import { AnswerView, AuditView, MetricsView, Pending, RankedRow, Rows, StepSecti
 import type { MapNode } from './HybridMap';
 import { COLOR, ICON, STEPS, type Run, type StepKey } from './model';
 
-/* ---------- a project that is not indexed yet ---------- */
-export function IndexGate({ state, onDone }: { state: IndexState; onDone: () => void }) {
+/* ---------- a project that is not indexed yet, or only in part ---------- */
+export function IndexGate({ state, onDone }: { state: IndexState; onDone: () => Promise<void> }) {
   const toast = useToast();
   const pending = state.docs.length - state.docs.filter((d) => d.indexed).length;
   const [going, setGoing] = useState(false); const [done, setDone] = useState(0); const [total, setTotal] = useState(1);
-  const go = () => {
-    setGoing(true); let n = 0, t = 1;
-    stream(withProject('/api/index', { graph: false }), {
-      start: (d) => { t = Math.max(1, d.docs); setTotal(t); }, doc_done: () => setDone(++n), doc_skip: () => setDone(++n),
-      error: (d) => toast(d.message),
-    }).done.then(onDone);
+  const go = async () => {
+    setGoing(true); setDone(0); let n = 0, failed = '';
+    await stream(withProject('/api/index', { graph: false }), {
+      start: (d) => setTotal(Math.max(1, d.docs)), doc_done: () => setDone(++n), doc_skip: () => setDone(++n),
+      error: (d) => { failed = d.message; },
+    }).done;
+    setGoing(false);
+    try { await onDone(); toast(failed || 'Indexed'); } catch (e) { toast((e as Error).message); }
   };
+  const label = going ? 'Indexing' : `Index ${pending} document${pending === 1 ? '' : 's'}`;
+  if (state.chunks) return <Button small tone="secondary" busy={going} onClick={go} title="These documents are not in the search yet">{label}</Button>;
   return (
     <div className="stage-empty"><Card glass>
       <div style={{ fontSize: 19, fontWeight: 600 }}>Index this project</div>
       <p className="muted sm">{pending} documents are not indexed yet. Hybrid indexing embeds each one and stores it. It needs no LLM and takes seconds.</p>
       {going && <Bar value={done} max={total} color="var(--primary)" />}
-      <Button busy={going} onClick={go}>{going ? 'Indexing' : `Index ${pending} documents`}</Button>
+      <Button busy={going} onClick={go}>{label}</Button>
     </Card></div>
   );
 }

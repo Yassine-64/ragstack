@@ -346,8 +346,8 @@ ragstack eval .data/multihop/musique-smoke/golden.jsonl --tag baseline \
 index cost and time next to the cost and latency per query, which are always reported.
 
 **Not measured here yet:** NQ and PopQA beyond the unit tests, token F1 and exact match (correctness uses the LLM judge), and any
-result numbers. Check each source dataset's licence before redistributing data; nothing is
-committed to this repository.
+result numbers. Check each source dataset's licence before redistributing data. Only the lab's
+23 MuSiQue passages are committed here, with their source in `evals/graph-sample/manifest.json`.
 
 ## Status
 

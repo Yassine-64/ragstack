@@ -4,12 +4,19 @@ and the unrestricted comparison shows what the ACL withheld."""
 import asyncio
 import json
 import uuid
+from dataclasses import replace
 
 import httpx
 import pytest
 
+from ragstack.domain.models import Principal
 from ragstack.domain.ports import Completion
+from ragstack.domain.services.graph import phrase_id
+from ragstack.infrastructure.repositories.graph import PostgresGraph
+from ragstack.infrastructure.repositories.search import PostgresHybridSearch
 from ragstack.interfaces.viz.app import create_app
+from ragstack.interfaces.viz.lab import Busy, Lab
+from ragstack.interfaces.viz.sample import Sample
 from tests.integration.test_graph_acl import RuleLLM, graph_container  # noqa: F401
 
 pytestmark = pytest.mark.integration
@@ -96,6 +103,15 @@ async def test_reset_leaves_a_tenant_the_lab_did_not_make_alone(client, graph_co
     assert await graph_container.chunks.count(real) == 1
 
 
+async def test_a_project_that_gained_other_documents_is_left_alone(client, graph_container, tenant, tmp_path):  # noqa: F811
+    """The list of projects is a local file, so a name in it can be a real tenant in this database."""
+    await index(client)
+    (tmp_path / "real.txt").write_text("Acme makes tnt.")
+    await graph_container.ingest_document(tmp_path / "real.txt", tenant, everyone=True)
+    assert (await client.post("/api/reset")).status_code == 403
+    assert await graph_container.chunks.count(tenant) == 3
+
+
 async def test_reset_waits_its_turn_while_the_same_project_is_indexed(client, graph_container):  # noqa: F811
     going, go_on = asyncio.Event(), asyncio.Event()
 
@@ -133,7 +149,7 @@ async def test_ask_as_unprivileged_user_withholds_and_leaks_nothing(client):
     )
     got = dict(ev)
     assert [s for s, _ in ev][-1] == "done" and "error" not in got
-    assert got["audit"]["leaks"] == 0 and got["audit"]["hidden_passages"] == 1
+    assert got["audit"]["leaks"] == 0 and got["audit"]["hidden_documents"] == 1
     assert got["summary"]["total_ms"] >= 0 and got["summary"]["llm_calls"] >= 2
     assert {"filter", "subgraph", "grade", "answer"} <= set(got)
     assert [w["source"] for w in got["compare"]["withheld"]] == ["acme.md"]
@@ -160,3 +176,70 @@ async def test_ghost_graph_marks_what_the_user_cannot_see(client):
     hidden = {n["label"] for n in g["nodes"] if n["hidden"]}
     assert "acme.md" in hidden and "Paris" in hidden
     assert "Alice" not in hidden
+
+
+async def test_the_audit_sees_a_document_of_another_tenant(client, graph_container, tmp_path, monkeypatch):  # noqa: F811
+    await index(client)
+    (tmp_path / "s.txt").write_text("Acme is based in Paris.")
+    other = f"other-{uuid.uuid4().hex[:8]}"
+    await graph_container.ingest_document(tmp_path / "s.txt", other, everyone=True)
+    theirs = Principal(tenant_id=other, user_id="alice")
+    search = PostgresHybridSearch.search
+
+    async def broken(self, principal, *args, **kwargs):  # a search that forgot whose question it is
+        return await search(self, theirs, *args, **kwargs)
+
+    monkeypatch.setattr(PostgresHybridSearch, "search", broken)
+    got = dict(events((await client.get("/api/ask", params={"user": "alice", "q": "Where is Acme?"})).text))
+    leaked = {c["name"]: c["leaked"] for c in got["audit"]["checks"]}
+    assert leaked["Dense candidates"] == ["s.txt"] and got["audit"]["leaks"] > 0
+
+
+async def test_the_audit_sees_an_edge_to_a_hidden_entity(client, graph_container, tenant, monkeypatch):  # noqa: F811
+    await index(client)
+    acme, paris = phrase_id(tenant, "Acme"), phrase_id(tenant, "Paris")
+    subgraph = PostgresGraph.subgraph
+
+    async def broken(self, principal):
+        sub = await subgraph(self, principal)
+        return replace(sub, synonym_edges=[(acme, paris, 0.9)])
+
+    monkeypatch.setattr(PostgresGraph, "subgraph", broken)
+    got = dict(events((await client.get("/api/ask", params={"user": "alice", "q": "Where is Acme?"})).text))
+    leaked = {c["name"]: c["leaked"] for c in got["audit"]["checks"]}
+    assert leaked["Graph loaded for PageRank"] == leaked["PageRank mass"] == ["paris"]
+
+
+async def test_a_document_nobody_was_granted_counts_as_withheld(client, graph_container, tenant):  # noqa: F811
+    await index(client)
+    async with graph_container.pool.connection() as conn:
+        await conn.execute(
+            "DELETE FROM access_grants WHERE document_id IN "
+            "(SELECT id FROM documents WHERE tenant_id = %s AND source_name = 'acme.md')",
+            (tenant,),
+        )
+    got = dict(events((await client.get("/api/ask", params={"user": "carol", "q": "Where is Acme?"})).text))
+    assert got["compare"]["same_as_all"] is False
+    assert [w["source"] for w in got["compare"]["withheld"]] == ["acme.md"]
+
+
+async def test_a_closed_page_frees_the_project_only_once_the_job_is_over(graph_container, tenant):  # noqa: F811
+    lab = Lab(graph_container, Sample(tenant, [], []))
+    over = asyncio.Event()
+
+    async def work(emit):
+        emit("start", {})
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await asyncio.sleep(0.05)
+            over.set()
+
+    stream = lab._stream(work, writes=True)
+    assert (await anext(stream))[0] == "start"
+    await stream.aclose()
+    with pytest.raises(Busy):
+        _ = lab.lock
+    await asyncio.wait_for(over.wait(), 5)
+    await asyncio.sleep(0)
+    assert not lab.lock.locked()

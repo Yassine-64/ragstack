@@ -109,6 +109,7 @@ class GraphSearchIndex:
         if query_vector is None or dense_k == 0:
             return base
         dense = {h.chunk.id: h.dense_score for h in base if h.dense_score is not None}
+        self._emit("query", text=query_text, user=principal.user_id)
         self._emit("dense", hits=[{"chunk": c, "score": s} for c, s in dense.items()])
         facts = await self.store.top_facts(principal, query_vector, self.config.linking_top_k)
         self._emit("facts", candidates=[_fact(h) for h in facts])
@@ -119,14 +120,17 @@ class GraphSearchIndex:
         self._emit("filter", kept=[_fact(h) for h in kept], tokens_in=tokens_in, tokens_out=tokens_out)
         if not kept:
             self._emit("fallback", reason="no fact survived the filter; returning dense results")
-            return base
+            return self._result(base)
 
         sub = await self.store.subgraph(principal)
         edges = len(sub.fact_edges) + len(sub.synonym_edges) + len(sub.mentions)
         self._emit(
             "subgraph",
             chunks=sorted({c for c, _ in sub.mentions}),
-            phrases=sorted({p for _, p in sub.mentions}),
+            phrases=sorted(
+                {p for _, p in sub.mentions}
+                | {p for a, b, _ in [*sub.fact_edges, *sub.synonym_edges] for p in (a, b)}
+            ),
             edges=edges,
         )
         reset = self._seeds(sub, kept, dense)
@@ -151,6 +155,9 @@ class GraphSearchIndex:
             replace(known[c], dense_rank=i, dense_score=scores.get(c, 0.0)) for i, c in enumerate(found, 1)
         ]
         rest = [h for h in base if h.sparse_rank is not None and h.chunk.id not in set(found)]
+        return self._result(hits + [replace(h, dense_rank=None, dense_score=None) for h in rest])
+
+    def _result(self, hits: list[SearchHit]) -> list[SearchHit]:
         self._emit(
             "result",
             chunks=[
@@ -164,7 +171,7 @@ class GraphSearchIndex:
                 for h in hits
             ],
         )
-        return hits + [replace(h, dense_rank=None, dense_score=None) for h in rest]
+        return hits
 
     def _emit(self, step: str, **payload: Any) -> None:
         if self.observer is not None:

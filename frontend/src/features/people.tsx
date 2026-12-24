@@ -147,11 +147,12 @@ export function DocDialog({ name, users, onClose, onDeleted }: { name: string | 
 }
 
 /* ---------- settings: which language model the lab uses ---------- */
-interface LlmState { provider: 'claude-code' | 'anthropic' | 'offline'; model: string; models: string[]; has_key: boolean; claude_code_found: boolean }
+interface LlmState { provider: 'claude-code' | 'anthropic' | 'offline' | 'server'; active: string; model: string; models: string[]; has_key: boolean; claude_code_found: boolean }
 const HINT = {
   'claude-code': 'Uses the Claude Code you are already signed in to on this machine. No key to paste.',
   anthropic: "Calls the Anthropic API directly. The key stays in this server's memory and is gone when it stops.",
   offline: 'A scripted stand-in with no network. Retrieval works, answers are canned.',
+  server: 'Set where the lab was started. Pick another one here to replace it until the lab stops.',
 };
 
 export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -166,7 +167,7 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
   };
   const save = async () => {
     if (!s) return;
-    try { setS(await post('/api/settings', { provider: s.provider, model: s.model, api_key: key || null })); setKey(''); await test(); }
+    try { if (s.provider !== 'server') setS(await post('/api/settings', { provider: s.provider, model: s.model, api_key: key || null })); setKey(''); await test(); }
     catch (e) { setStatus(<Badge tone="warn">{(e as Error).message}</Badge>); }
   };
   const providerStatus = !s ? null : s.provider === 'claude-code'
@@ -177,10 +178,11 @@ export function SettingsSheet({ open, onClose }: { open: boolean; onClose: () =>
       footer={<><Button tone="secondary" onClick={test}>Test</Button><Button onClick={save}>Save and test</Button></>}>
       {s && <div className="card pad">
         <div><div style={{ fontWeight: 600 }}>Language model</div><p className="muted sm">Used to read documents, filter facts and write answers.</p></div>
-        <Segmented label="Provider" value={s.provider} onChange={(provider) => { setS({ ...s, provider }); setStatus(null); }}
+        <p className="sm">In use: <b>{s.active}</b></p>
+        <Segmented label="Provider" value={s.provider as Exclude<LlmState['provider'], 'server'>} onChange={(provider) => { setS({ ...s, provider }); setStatus(null); }}
           items={[{ key: 'claude-code', label: 'Claude Code' }, { key: 'anthropic', label: 'API key' }, { key: 'offline', label: 'Offline' }]} />
         <p className="muted sm">{HINT[s.provider]}</p>
-        <Field label="Model"><Select value={s.model} disabled={s.provider === 'offline'} onChange={(e) => setS({ ...s, model: e.target.value })}>{s.models.map((m) => <option key={m}>{m}</option>)}</Select></Field>
+        <Field label="Model"><Select value={s.model} disabled={s.provider === 'offline' || s.provider === 'server'} onChange={(e) => setS({ ...s, model: e.target.value })}>{s.models.map((m) => <option key={m}>{m}</option>)}</Select></Field>
         {s.provider === 'anthropic' && <Field label="Anthropic API key"><input className="input" type="password" autoComplete="off" spellCheck={false} placeholder="sk-ant-..." value={key} onChange={(e) => setKey(e.target.value)} /></Field>}
         <div aria-live="polite" className={cx('sm')}>{status ?? providerStatus}</div>
       </div>}

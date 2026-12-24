@@ -63,7 +63,9 @@ def create_app(container: Container, sample_root: Path = _SAMPLE) -> FastAPI:
         index = _WEB / "index.html"
         if not index.is_file():
             return HTMLResponse(_MISSING, status_code=503, headers={"Cache-Control": "no-store"})
-        return FileResponse(index, headers={"Cache-Control": "no-store"})
+        # no other site may show the page inside its own, where a click could land on Reset
+        headers = {"Cache-Control": "no-store", "Content-Security-Policy": "frame-ancestors 'none'"}
+        return FileResponse(index, headers=headers)
 
     for route in _PAGES:
         app.add_api_route(f"/{route}", page, methods=["GET"], include_in_schema=False)
@@ -102,8 +104,8 @@ def create_app(container: Container, sample_root: Path = _SAMPLE) -> FastAPI:
     async def add_project(body: NewProject) -> dict[str, str]:
         try:
             return {"id": await projects.add(body.source, body.method, body.title, body.folder, body.dataset)}
-        except ValueError as e:
-            raise HTTPException(400, str(e)) from e
+        except (ValueError, OSError, KeyError) as e:  # what a folder or its manifest can get wrong
+            raise HTTPException(400, f"{type(e).__name__}: {e}" if isinstance(e, KeyError) else str(e)) from e
 
     @app.delete("/api/projects/{project}")
     async def delete_project(project: str) -> dict[str, bool]:

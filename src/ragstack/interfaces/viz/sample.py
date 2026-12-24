@@ -98,6 +98,9 @@ def load_sample(root: Path) -> Sample:
                 users=tuple(d.get("users", [])),
             )
         )
+    names = [d.name for d in docs]
+    if twice := sorted({n for n in names if names.count(n) > 1}):  # the name is what tells documents apart
+        raise ValueError(f"two documents are called {', '.join(twice)}")
     seen: dict[str, int] = {}
     for d in docs:
         seen[d.title] = seen.get(d.title, 0) + 1

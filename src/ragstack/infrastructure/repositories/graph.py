@@ -273,7 +273,7 @@ class PostgresGraph:
     async def visible_facts(self, principal: Principal) -> list[FactHit]:
         """Every fact the principal may read, with score 0. For showing a graph, not for search."""
         async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(_ALL_FACTS, _acl(principal))
+            await cur.execute(self._sql(_ALL_FACTS), _acl(principal))
             rows = await cur.fetchall()
         return [
             FactHit(
@@ -300,6 +300,6 @@ class PostgresGraph:
         if not chunk_ids:
             return []
         async with self.pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            await cur.execute(_CHUNKS, {**_acl(principal), "ids": chunk_ids})
+            await cur.execute(self._sql(_CHUNKS), {**_acl(principal), "ids": chunk_ids})
             rows = await cur.fetchall()
         return [(_chunk(r), r["source_name"]) for r in rows]

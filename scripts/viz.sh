@@ -41,6 +41,7 @@ run_lab() { need uv "Install it from https://docs.astral.sh/uv/"; echo "RagStack
 
 case "${1:-run}" in
   run)
+    install_python
     if ui_is_stale; then build_ui; else echo "UI build is up to date."; fi
     run_lab ;;
   build) build_ui ;;
@@ -53,6 +54,7 @@ case "${1:-run}" in
   check)
     install_python; install_ui
     uv run ruff check src tests
+    uv run mypy
     uv run pytest -q tests/integration/test_lab.py tests/integration/test_hybrid_lab.py tests/unit/test_viz_guard.py
     (cd frontend && npm run typecheck && npm test) ;;
   help|-h|--help) usage ;;

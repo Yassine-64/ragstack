@@ -11,6 +11,7 @@ from ragstack.domain.ports import ChatMessage
 from ragstack.infrastructure.di.container import Container
 
 MODELS = ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
+PROVIDERS = ("claude-code", "anthropic", "offline")
 _DEPENDENTS = (
     "judge_llm",
     "index_llm",
@@ -27,22 +28,22 @@ _DEPENDENTS = (
 class LlmChoice:
     def __init__(self, container: Container) -> None:
         self.c = container
-        self.provider = container.settings.llm
-        self.model = container.settings.claude_code_model
         self.key_set = bool(container.settings.anthropic_api_key)
 
     def status(self) -> dict[str, Any]:
         s = self.c.settings
+        kind, _, model = self.c.llm.name.partition(":")  # what really runs, whatever was asked for
         return {
-            "provider": self.provider if self.provider in {"claude-code", "anthropic"} else "offline",
-            "model": self.model,
+            "provider": {"scripted": "offline"}.get(kind, kind if kind in PROVIDERS else "server"),
+            "active": self.c.llm.name,
+            "model": model if model in MODELS else MODELS[0],
             "models": MODELS,
             "claude_code_found": shutil.which(s.claude_code_bin) is not None,
             "has_key": self.key_set,
         }
 
     def apply(self, provider: str, model: str, api_key: str | None = None) -> None:
-        if provider not in {"claude-code", "anthropic", "offline"}:
+        if provider not in PROVIDERS:
             raise ValueError("provider must be claude-code, anthropic or offline")
         if model not in MODELS:
             raise ValueError(f"model must be one of {', '.join(MODELS)}")
@@ -71,7 +72,6 @@ class LlmChoice:
         self.c.__dict__["llm"] = llm
         for name in _DEPENDENTS:
             self.c.__dict__.pop(name, None)
-        self.provider, self.model = provider, model
 
     async def test(self) -> dict[str, Any]:
         t0 = time.perf_counter()

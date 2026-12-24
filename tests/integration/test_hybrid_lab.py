@@ -1,6 +1,7 @@
 """Hybrid lab on real Postgres: the map and every step respect the ACL, projects list what each method can
 use, and settings change the LLM without ever echoing a key."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -75,14 +76,51 @@ async def test_a_sample_project_can_be_made_for_either_method(client):  # noqa: 
     assert listed["graph-copy"]["method"] == "graph" and listed["graph-copy"]["source"] == "dataset"
 
 
-async def test_settings_never_echo_a_key(client):  # noqa: F811
-    assert (await client.get("/api/settings")).json()["provider"] in {"claude-code", "anthropic", "offline"}
-    assert (
-        await client.post("/api/settings", json={"provider": "anthropic", "model": "claude-haiku-5-5"})
-    ).status_code == 400
-    after = await client.post("/api/settings", json={"provider": "offline", "model": "claude-haiku-5-5"})
-    assert after.json()["provider"] == "offline"
-    assert "api_key" not in after.text and "sk-" not in after.text
+async def test_settings_never_echo_a_key(client, graph_container):  # noqa: F811
+    body = {"provider": "anthropic", "model": "claude-haiku-5-5"}
+    assert (await client.post("/api/settings", json=body)).status_code == 400  # no key yet
+    graph_container.settings.anthropic_api_key = "sk-test-secret"
+    status = await client.get("/api/settings")
+    offline = await client.post("/api/settings", json={**body, "provider": "offline"})
+    assert offline.json()["provider"] == "offline" and offline.json()["active"] == "scripted"
+    assert "secret" not in status.text + offline.text
+
+
+async def test_settings_name_the_model_that_really_runs(client, graph_container):  # noqa: F811
+    for name, provider in (
+        ("google:gemini-3.5-flash-lite", "server"),
+        ("claude-code:claude-haiku-5-5", "claude-code"),
+        ("scripted", "offline"),
+    ):
+        graph_container.llm.name = name
+        got = (await client.get("/api/settings")).json()
+        assert (got["provider"], got["active"]) == (provider, name)
+
+
+async def test_a_folder_cannot_bring_in_files_from_outside_it(client, tmp_path):  # noqa: F811
+    (tmp_path / "secret.txt").write_text("TOP SECRET")
+    folder = tmp_path / "docs"
+    folder.mkdir()
+    (folder / "a.md").write_text("hello")
+    (folder / "x.md").symlink_to(tmp_path / "secret.txt")
+    made = await client.post("/api/projects", json={"folder": str(folder), "title": f"F {tmp_path.name}"})
+    docs = (await client.get("/api/sample", params={"project": made.json()["id"]})).json()["docs"]
+    assert [d["name"] for d in docs] == ["a.md"]
+    for i, file in enumerate(("../secret.txt", "missing.md")):
+        manifest = {"tenant": "t", "users": [], "docs": [{"file": file, "everyone": True}]}
+        (folder / "manifest.json").write_text(json.dumps(manifest))
+        r = await client.post("/api/projects", json={"folder": str(folder), "title": f"Bad {i}"})
+        assert r.status_code == 400
+
+
+def test_two_documents_with_one_name_are_refused(tmp_path):
+    for group in ("public", "hr"):
+        (tmp_path / group).mkdir()
+        (tmp_path / group / "notes.md").write_text(group)
+    docs = [{"file": "public/notes.md", "everyone": True}, {"file": "hr/notes.md", "groups": ["hr"]}]
+    (tmp_path / "manifest.json").write_text(json.dumps({"tenant": "t", "users": [], "docs": docs}))
+    with pytest.raises(ValueError, match=r"notes\.md"):
+        load_sample(tmp_path)
 
 
 async def test_datasets_are_offered_and_can_start_a_project(client):  # noqa: F811

@@ -158,7 +158,7 @@ export function GraphPage() {
     await loadGraph();
   });
   const doReset = () => lock(async () => {
-    setState(await post(withProject('/api/reset')));
+    try { setState(await post(withProject('/api/reset'))); } catch (e) { return toast((e as Error).message); }
     setRuns({}); setHistory([]); setIndexRun(null); setLog([]); eng.current?.setMarks({}); await loadGraph(); changeTab('index');
   });
 
